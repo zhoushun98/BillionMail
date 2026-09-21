@@ -34,7 +34,6 @@ import (
 	"billionmail-core/internal/service/rspamd"
 	"billionmail-core/internal/service/timers"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"net/http"
 	"net/http/httputil"
@@ -93,15 +92,7 @@ func webBaseRoot(basePath string) string {
 func stripWebBasePathMiddleware(basePath string) ghttp.HandlerFunc {
 	return func(r *ghttp.Request) {
 		if basePath != "" {
-			if r.URL.Path == basePath {
-				r.URL.Path = "/"
-			} else if strings.HasPrefix(r.URL.Path, basePath+"/") {
-				r.URL.Path = strings.TrimPrefix(r.URL.Path, basePath)
-				if r.URL.Path == "" {
-					r.URL.Path = "/"
-				}
-			}
-
+			r.URL.Path = trimWebBasePath(r.URL.Path, basePath)
 			r.URL.RawPath = ""
 		}
 
@@ -193,6 +184,10 @@ var (
 			s := g.Server(consts.DEFAULT_SERVER_NAME)
 			webBasePath := configuredWebBasePath()
 
+			// hook 里要用它拼跳转地址，必须在绑定 hook 之前定好，
+			// 下面的 SetHTTPSPort 也复用同一个值，避免两处取值不一致。
+			httpsPort := resolvedHTTPSPort(ctx)
+
 			// Use Redis for session storage
 			// s.SetSessionStorage(gsession.NewStorageRedis(g.Redis()))
 
@@ -228,9 +223,19 @@ var (
 			// Bind Server Hooks
 			s.BindHookHandlerByMap("/*", map[ghttp.HookName]ghttp.HandlerFunc{
 				ghttp.HookBeforeServe: func(r *ghttp.Request) {
+					// 明文 HTTP 一律跳到 HTTPS，先于 SafePath 处理：
+					// 登录页、Webmail 都不能让密码以明文过网。
+					if enforceHTTPS(r, webBasePath, httpsPort) {
+						r.ExitAll()
+						return
+					}
+
 					// Safe path check
 					if safepath != "" {
-						if r.URL.Path == "/"+safepath {
+						// hook 早于 stripWebBasePathMiddleware 执行，先剥掉反向代理前缀再比较路径
+						reqPath := trimWebBasePath(r.URL.Path, webBasePath)
+
+						if reqPath == "/"+safepath {
 							// Set session
 							err := r.Session.Set("safe_path_pass", true)
 
@@ -244,7 +249,28 @@ var (
 						}
 
 						// check if the request is in the excluded URIs
-						if _, ok := excludesURIs[r.URL.Path]; ok {
+						if _, ok := excludesURIs[reqPath]; ok {
+							return
+						}
+
+						// Roundcube / ACME HTTP-01 / 跟踪链接属于公共路由，不能要求 safe_path_pass
+						if isSafePathExemptURI(reqPath) {
+							return
+						}
+
+						// 控制台入口必须先于静态文件放行处理：GoFrame 把 / 和 /index.html
+						// 直接映射到 public/dist/index.html，一旦走进下面的 IsFileRequest
+						// 就绕过了 SafePath。
+						if isConsoleEntryURI(reqPath) && !r.Session.MustGet("safe_path_pass", false).Bool() {
+							if target := webmailRedirectTarget(reqPath, webBasePath); target != "" {
+								// 根路径留给普通邮箱用户，管理后台只在 SafePath 背后
+								r.Response.Header().Set("Location", target)
+								r.Response.WriteHeader(http.StatusFound)
+							} else {
+								r.Response.WriteHeader(404)
+							}
+
+							r.ExitAll()
 							return
 						}
 
@@ -253,7 +279,7 @@ var (
 						}
 
 						if !r.Session.MustGet("safe_path_pass", false).Bool() {
-							if strings.HasPrefix(r.URL.Path, "/api/") {
+							if strings.HasPrefix(reqPath, "/api/") {
 								// Check if the request is an API token request
 								if claims, err := rbac2.JWT().ParseTokenByRequest(r); err == nil && claims != nil && claims.ApiToken {
 									return
@@ -456,52 +482,9 @@ var (
 			public.SelfSignedCert().Generate()
 
 			// Enable HTTPS
-			defaultCrtPair, _ := tls.LoadX509KeyPair(public.AbsPath(consts.SSL_PATH, "cert.pem"), public.AbsPath(consts.SSL_PATH, "key.pem"))
-			crtMap := make(map[string]*tls.Certificate)
-			crtMapMutex := sync.RWMutex{}
-			s.EnableHTTPS(public.AbsPath(consts.SSL_PATH, "cert.pem"), public.AbsPath(consts.SSL_PATH, "key.pem"), &tls.Config{
-				GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
-					domain := info.ServerName
-
-					crtMapMutex.RLock()
-					if crtPair, ok := crtMap[domain]; ok {
-						crtMapMutex.RUnlock()
-						return crtPair, nil
-					}
-					crtMapMutex.RUnlock()
-
-					if exists, _ := g.DB().Model("domain").Where("a_record", public.FormatMX(domain)).Exist(); !exists {
-						return &defaultCrtPair, nil
-					}
-
-					g.Log().Debug(ctx, "Get TLS certificate for domain", domain)
-
-					crtMapMutex.Lock()
-					defer crtMapMutex.Unlock()
-
-					if crt, ok := crtMap[domain]; ok {
-						return crt, nil
-					}
-
-					crtPath := public.AbsPath(consts.SSL_PATH, public.FormatMX(domain), "fullchain.pem")
-					keyPath := public.AbsPath(consts.SSL_PATH, public.FormatMX(domain), "privkey.pem")
-
-					if !public.FileExists(crtPath) || !public.FileExists(keyPath) {
-						return &defaultCrtPair, nil
-					}
-
-					crtPair, err := tls.LoadX509KeyPair(crtPath, keyPath)
-
-					if err != nil {
-						g.Log().Warning(ctx, "Failed to load TLS certificate for domain", domain, err)
-						return &defaultCrtPair, nil
-					}
-
-					crtMap[domain] = &crtPair
-
-					return &crtPair, nil
-				},
-			})
+			// 证书文件被替换后下一次握手即生效，申请/续期/上传证书都不再需要重启 core
+			certStore := newReloadingCertStore(consoleCertFiles(), resolveDomainCertFiles)
+			s.EnableHTTPS(certStore.fallback.crt, certStore.fallback.key, certStore.tlsConfig())
 
 			// attempt add http port
 			if httpPort, err := public.DockerEnv("HTTP_PORT"); err == nil && httpPort != "" {
@@ -509,10 +492,7 @@ var (
 			}
 
 			// Set HTTPS ports
-			s.SetHTTPSPort(g.Cfg().MustGet(ctx, "server.httpsPort", 443).Int())
-			if httpsPort, err := public.DockerEnv("HTTPS_PORT"); err == nil && httpsPort != "" {
-				s.SetHTTPSPort(gconv.Int(httpsPort))
-			}
+			s.SetHTTPSPort(httpsPort)
 
 			var apiDocEnabled bool
 			err = public.OptionsMgrInstance.GetOption(ctx, "API_DOC_ENABLED", &apiDocEnabled)
