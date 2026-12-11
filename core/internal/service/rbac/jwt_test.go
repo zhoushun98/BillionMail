@@ -225,6 +225,18 @@ func TestJWTService_SigningMethod(t *testing.T) {
 	assert.True(t, parsed.Valid)
 }
 
+func TestJWTService_ParseToken_RejectsOtherAlgorithms(t *testing.T) {
+	svc := newTestJWTService("alg-secret")
+
+	// HS512 签名、同一密钥：算法不是 HS256 就必须拒绝
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS512, &JWTCustomClaims{Username: "x", ApiToken: true}).
+		SignedString([]byte(svc.Secret))
+	require.NoError(t, err)
+
+	_, err = svc.ParseToken(token)
+	assert.Error(t, err)
+}
+
 func TestJWTCustomClaims_Struct(t *testing.T) {
 	claims := JWTCustomClaims{
 		AccountId: 42,

@@ -102,7 +102,8 @@ func convertEnvToConfig(envMap map[string]string) *v1.SystemConfig {
 
 	// Basic configuration
 	config.AdminUsername = envMap["ADMIN_USERNAME"]
-	config.AdminPassword = envMap["ADMIN_PASSWORD"]
+	// 管理员口令不回显：前端改密码只写不读，回显只会让 Token 泄露直接升级成口令泄露
+	config.AdminPassword = ""
 	config.SafePath = envMap["SafePath"]
 	config.Hostname = envMap["BILLIONMAIL_HOSTNAME"]
 

@@ -180,10 +180,8 @@ func (m *ConfigManager) updateDockerCompose(ctx context.Context, configs []map[s
 
 	// Step 1: 复制宿主机的 docker-compose.yml 到宿主机的 core-data 目录
 	// 注意：这里目标路径使用宿主机的路径，因为 chroot /host_root 看到的是宿主机文件系
-	copyCmd := []string{
-		"/bin/sh", "-c",
-		fmt.Sprintf(`chroot /host_root cp "%s" "%s"`, originalPath, hostTempDockerComposePath),
-	}
+	// 以 argv 执行，路径不经过 shell 解释
+	copyCmd := []string{"chroot", "/host_root", "cp", originalPath, hostTempDockerComposePath}
 	result, err := dk.ExecHostCommand(ctx, copyCmd)
 	if err != nil || result.ExitCode != 0 {
 		return gerror.New("failed to copy original configuration file, please check path and permissions")
@@ -220,10 +218,7 @@ func (m *ConfigManager) updateDockerCompose(ctx context.Context, configs []map[s
 	}
 
 	// 然后从宿主机临时位置复制到最终目标位置
-	copyOutputCmd := []string{
-		"/bin/sh", "-c",
-		fmt.Sprintf(`chroot /host_root cp "%s" "%s"`, hostTempOutputPath, outputPath),
-	}
+	copyOutputCmd := []string{"chroot", "/host_root", "cp", hostTempOutputPath, outputPath}
 
 	result, err = dk.ExecHostCommand(ctx, copyOutputCmd)
 	if err != nil || result.ExitCode != 0 {

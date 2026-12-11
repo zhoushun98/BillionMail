@@ -359,6 +359,13 @@ func EnsurePostfixConfExists(ctx context.Context) {
 		}
 	}
 
+	// 数据库账号/密码更换后（如 harden-pgsql.sh），把中继查表配置里的旧凭据同步成 .env 当前值
+	if changed, err := createPostfixSqlConfigFile(); err != nil {
+		g.Log().Errorf(ctx, "Failed to sync postfix SQL configuration files: %v", err)
+	} else if changed {
+		needReload = true
+	}
+
 	if needReload {
 		if err := reloadPostfixConfigs2(ctx); err != nil {
 			g.Log().Errorf(ctx, "Failed to reload Postfix configs after creating necessary files: %v", err)
@@ -725,58 +732,13 @@ func ensurePostfixRelayConfig(mainCfPath string, enableRelay bool) error {
 		g.Log().Info(context.Background(), "Created PostgreSQL configuration directory:", sqlConfigDir)
 	}
 
-	if err := createPostfixSqlConfigFile(); err != nil {
+	if _, err := createPostfixSqlConfigFile(); err != nil {
 		return gerror.Newf("Failed to create SQL configuration files: %v", err)
 	}
 
 	// 3. update main.cf
 	if err := writePostfixRelayConfig(mainCfPath, enableRelay); err != nil {
 		return err
-	}
-
-	return nil
-}
-
-// createPostfixSqlConfigFile
-func createPostfixSqlConfigFile() error {
-	dbpass, _ := public.DockerEnv("DBPASS")
-	dbname, _ := public.DockerEnv("DBNAME")
-	dbuser, _ := public.DockerEnv("DBUSER")
-
-	sqlConfigFiles := map[string]string{
-		"pgsql_sender_relay_maps.cf": fmt.Sprintf(`user = %s
-password = %s
-hosts = pgsql
-dbname = %s
-
-query = SELECT CONCAT('[', rc.relay_host, ']:', rc.relay_port) FROM bm_relay_config rc JOIN bm_relay_domain_mapping rdm ON rc.id = rdm.relay_id WHERE rdm.sender_domain = REPLACE('%%s', '@', '') AND rc.active = 1 LIMIT 1`, dbuser, dbpass, dbname),
-
-		"pgsql_sender_transport_maps.cf": fmt.Sprintf(`user = %s
-password = %s
-hosts = pgsql
-dbname = %s
-
-query = SELECT CONCAT(smtp_name, ':') FROM bm_domain_smtp_transport WHERE domain = '%%s' LIMIT 1`, dbuser, dbpass, dbname),
-	}
-
-	sqlDir := path.Join(postfixConfigDir, "sql")
-	if !gfile.Exists(sqlDir) {
-		if err := gfile.Mkdir(sqlDir); err != nil {
-			return gerror.Newf("Failed to create SQL directory: %v", err)
-		}
-		g.Log().Info(context.Background(), "Created SQL directory:", sqlDir)
-	}
-
-	for fileName, fileContent := range sqlConfigFiles {
-		filePath := path.Join(sqlDir, fileName)
-		if !gfile.Exists(filePath) {
-			if err := gfile.PutContents(filePath, fileContent); err != nil {
-				return gerror.Newf("Failed to create SQL configuration file %s: %v", fileName, err)
-			}
-			g.Log().Infof(context.Background(), "Created SQL configuration file: %s", filePath)
-		} else {
-			g.Log().Debugf(context.Background(), "SQL configuration file already exists: %s", filePath)
-		}
 	}
 
 	return nil
@@ -825,7 +787,7 @@ sender_dependent_default_transport_maps = pgsql:/etc/postfix/sql/pgsql_sender_tr
 			}
 			modified = true
 		}
-    
+
 	} else if hasConfigBlock {
 		// Remove the relay configuration block
 		content = content[:beginIndex] + content[endIndex+len(endMarker):]

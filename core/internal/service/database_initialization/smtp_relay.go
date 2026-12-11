@@ -101,13 +101,14 @@ func cleanupAndIndexRelayDomainMapping(ctx context.Context) error {
 		return gerror.New("Table bm_relay_domain_mapping does not exist")
 	}
 
-	exists, err := g.DB().Model("pg_indexes").Fields("1").
-		Where("indexname", "uk_relay_domain").
-		Value()
+	// 原来用 Model("pg_indexes").Fields("1")，GoFrame 会把 1 当列名加引号生成 SELECT "1"，
+	// 每次启动都报 column "1" does not exist 并提前返回，唯一索引从未建立
+	exists, err := g.DB().GetValue(ctx,
+		"SELECT COUNT(*) FROM pg_indexes WHERE indexname = ?", "uk_relay_domain")
 	if err != nil {
 		return err
 	}
-	if exists != nil && exists.Int() == 1 {
+	if exists.Int() > 0 {
 		g.Log().Info(ctx, "Unique index uk_relay_domain already exists, skip cleanup.")
 		return nil
 	}
@@ -125,7 +126,7 @@ func cleanupAndIndexRelayDomainMapping(ctx context.Context) error {
 	}
 
 	_, err = g.DB().Exec(ctx, `
-		CREATE UNIQUE INDEX uk_relay_domain 
+		CREATE UNIQUE INDEX IF NOT EXISTS uk_relay_domain
 		ON bm_relay_domain_mapping(relay_id, sender_domain)
 	`)
 	if err != nil {

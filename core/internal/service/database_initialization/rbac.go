@@ -173,8 +173,9 @@ func init() {
 		})
 
 		// Generate default API Token
+		// 签名密钥改为独立随机后，旧密钥签出的 API_TOKEN 验签不过，需要重新生成
 		var api_token string
-		if err = public.OptionsMgrInstance.GetOption(context.Background(), "API_TOKEN", &api_token); err != nil || api_token == "" {
+		if err = public.OptionsMgrInstance.GetOption(context.Background(), "API_TOKEN", &api_token); err != nil || api_token == "" || !apiTokenStillValid(api_token) {
 			api_token, _, err = rbac.JWT().GenerateApiToken(adminId, adminUsername, []string{"admin"})
 			if err == nil {
 				if err = public.OptionsMgrInstance.SetOption(context.Background(), "API_TOKEN", api_token); err != nil {
@@ -185,4 +186,11 @@ func init() {
 
 		g.Log().Info(context.Background(), "RBAC tables initialized successfully")
 	})
+}
+
+// apiTokenStillValid 判断已保存的 API Token 能否用当前签名密钥验签通过。
+func apiTokenStillValid(token string) bool {
+	claims, err := rbac.JWT().ParseToken(token)
+
+	return err == nil && claims != nil && claims.ApiToken
 }

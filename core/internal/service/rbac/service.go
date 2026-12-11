@@ -3,6 +3,7 @@ package rbac
 import (
 	"billionmail-core/internal/model"
 	"context"
+	"sync"
 )
 
 // Account service interface
@@ -107,11 +108,14 @@ var (
 
 // Get JWT service instance
 func JWT() *JWTService {
-	if iJWTService == nil {
+	// 首次调用会生成并落盘随机密钥，并发进入时必须只生成一次
+	jwtServiceOnce.Do(func() {
 		iJWTService = newJWTService()
-	}
+	})
 	return iJWTService
 }
+
+var jwtServiceOnce sync.Once
 
 // Get account service instance
 func Account() IAccount {

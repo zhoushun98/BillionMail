@@ -23,12 +23,9 @@ func (c *ControllerV1) GetPostfixQueueList(ctx context.Context, req *v1.GetPostf
 		return res, nil
 	}
 	defer dk.Close()
-	var cmd []string
-	if req.Domain != "" {
-		cmd = []string{"sh", "-c", "postqueue -j | grep -i '" + req.Domain + "'"}
-	} else {
-		cmd = []string{"postqueue", "-j"}
-	}
+	// 不能把 domain 拼进 sh -c：它是请求参数，拼进去就是容器内 root 命令注入。
+	// 固定执行 postqueue -j，按域名过滤放到 Go 里做。
+	cmd := []string{"postqueue", "-j"}
 	result, err := dk.ExecCommandByName(ctx, consts.SERVICES.Postfix, cmd, "root")
 	if err != nil {
 		g.Log().Error(ctx, "Failed to execute command in container :", err, "command:", strings.Join(cmd, " "))
@@ -50,7 +47,7 @@ func (c *ControllerV1) GetPostfixQueueList(ctx context.Context, req *v1.GetPostf
 	lines := strings.Split(result.Output, "\n")
 	list := make([]v1.QueueMailItem, 0)
 	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
+		if strings.TrimSpace(line) == "" || !queueLineMatches(line, req.Domain) {
 			continue
 		}
 		var item struct {
@@ -89,4 +86,14 @@ func (c *ControllerV1) GetPostfixQueueList(ctx context.Context, req *v1.GetPostf
 	res.Data.Total = len(list)
 	res.SetSuccess(public.LangCtx(ctx, "get postfix queue list success"))
 	return res, nil
+}
+
+// queueLineMatches 取代原来的 `grep -i '<domain>'`：对 postqueue -j 的单行 JSON
+// 做大小写不敏感的子串匹配，domain 为空时全部保留。
+func queueLineMatches(line, domain string) bool {
+	if domain == "" {
+		return true
+	}
+
+	return strings.Contains(strings.ToLower(line), strings.ToLower(domain))
 }

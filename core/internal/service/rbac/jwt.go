@@ -34,22 +34,19 @@ type JWTService struct {
 
 // newJWTService creates a new JWTService instance
 func newJWTService() *JWTService {
-	defaultJwtSecret := ""
-
-	if dbpass, err := public.DockerEnv("DBPASS"); err == nil {
-		defaultJwtSecret += dbpass
-	}
-
-	if redispass, err := public.DockerEnv("REDISPASS"); err == nil {
-		defaultJwtSecret += redispass
-	}
-
-	if defaultJwtSecret == "" {
-		panic("no default jwt secret found")
+	// 显式配置的 jwt.secret 优先；否则使用持久化的随机密钥。
+	// 不再退回 DBPASS + REDISPASS：那等于把签名密钥绑在数据库口令上，口令泄露即可伪造管理员 Token。
+	secret := g.Cfg().MustGet(context.Background(), "jwt.secret", "").String()
+	if secret == "" {
+		var err error
+		secret, err = loadOrCreateJWTSecret(jwtSecretFile())
+		if err != nil {
+			panic(fmt.Sprintf("failed to load jwt secret: %v", err))
+		}
 	}
 
 	return &JWTService{
-		Secret:        g.Cfg().MustGet(context.Background(), "jwt.secret", defaultJwtSecret).String(),
+		Secret:        secret,
 		AccessExpiry:  time.Duration(g.Cfg().MustGet(context.Background(), "jwt.accessExpiry", 86400).Int()) * time.Second,
 		RefreshExpiry: time.Duration(g.Cfg().MustGet(context.Background(), "jwt.refreshExpiry", 86400*7).Int()) * time.Second,
 	}
@@ -138,7 +135,7 @@ func (s *JWTService) ParseToken(tokenString string) (*JWTCustomClaims, error) {
 
 	token, err := jwt.ParseWithClaims(tokenString, &JWTCustomClaims{}, func(token *jwt.Token) (interface{}, error) {
 		return []byte(s.Secret), nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
 
 	if err != nil {
 		return nil, err
@@ -224,6 +221,13 @@ func (s *JWTService) JWTAuthMiddleware(r *ghttp.Request) {
 	claims, err := s.ParseToken(tokenString)
 	if err != nil {
 		//resp.Msg = fmt.Sprintf("invalid token: %s", err.Error())
+		r.Response.WriteJson(resp)
+		r.Exit()
+		return
+	}
+
+	// 永不过期的 API Token 必须就是当前保存的那一枚，伪造的、已重新生成作废的一律拒绝
+	if claims.ApiToken && !IsCurrentApiToken(r.GetCtx(), tokenString) {
 		r.Response.WriteJson(resp)
 		r.Exit()
 		return

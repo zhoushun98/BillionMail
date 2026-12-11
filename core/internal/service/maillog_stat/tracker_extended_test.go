@@ -406,7 +406,8 @@ func TestGetTrackingURL_Roundtrip(t *testing.T) {
 		MessageID  string `json:"message_id"`
 		URL        string `json:"url"`
 	}
-	err := Decrypt(encrypted, &data)
+	signed, err := ParseTrackingToken(encrypted, &data)
+	assert.True(t, signed, "tracking links must be signed")
 	require.NoError(t, err)
 
 	assert.Equal(t, "click", data.Type)
@@ -435,7 +436,8 @@ func TestGetTrackingPixel_Roundtrip(t *testing.T) {
 		Recipient  string `json:"recipient"`
 		MessageID  string `json:"message_id"`
 	}
-	err := Decrypt(encrypted, &data)
+	signed, err := ParseTrackingToken(encrypted, &data)
+	assert.True(t, signed, "tracking links must be signed")
 	require.NoError(t, err)
 
 	assert.Equal(t, "open", data.Type)

@@ -104,8 +104,9 @@ func TestTrackerPipeline_EncryptDecryptRoundtrip(t *testing.T) {
 			MessageID  string `json:"message_id"`
 			URL        string `json:"url"`
 		}
-		err := Decrypt(enc, &data)
+		signed, err := ParseTrackingToken(enc, &data)
 		require.NoError(t, err, "decrypt failed for part %d", i)
+		assert.True(t, signed, "tracking links must be signed")
 
 		assert.Equal(t, 777, data.CampaignID)
 		assert.Equal(t, "user@dest.com", data.Recipient)
@@ -160,8 +161,10 @@ func TestMultipleTrackersIndependence(t *testing.T) {
 		CampaignID int    `json:"campaign_id"`
 		Recipient  string `json:"recipient"`
 	}
-	require.NoError(t, Decrypt(enc1, &data1))
-	require.NoError(t, Decrypt(enc2, &data2))
+	_, err1 := ParseTrackingToken(enc1, &data1)
+	require.NoError(t, err1)
+	_, err2 := ParseTrackingToken(enc2, &data2)
+	require.NoError(t, err2)
 
 	assert.Equal(t, 1, data1.CampaignID)
 	assert.Equal(t, "user1@test.com", data1.Recipient)
@@ -312,7 +315,8 @@ func TestTrackerWithApiTemplateIdOffset(t *testing.T) {
 	var data struct {
 		CampaignID int `json:"campaign_id"`
 	}
-	require.NoError(t, Decrypt(enc, &data))
+	_, err := ParseTrackingToken(enc, &data)
+	require.NoError(t, err)
 	assert.Equal(t, apiTemplateId, data.CampaignID)
 }
 
@@ -340,8 +344,10 @@ func TestTrackingURLvsPixel_DifferentTypes(t *testing.T) {
 	var clickData, pixelData struct {
 		Type string `json:"type"`
 	}
-	require.NoError(t, Decrypt(clickEnc, &clickData))
-	require.NoError(t, Decrypt(pixelEnc, &pixelData))
+	_, errClick := ParseTrackingToken(clickEnc, &clickData)
+	require.NoError(t, errClick)
+	_, errPixel := ParseTrackingToken(pixelEnc, &pixelData)
+	require.NoError(t, errPixel)
 
 	assert.Equal(t, "click", clickData.Type)
 	assert.Equal(t, "open", pixelData.Type)

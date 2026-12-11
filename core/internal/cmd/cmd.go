@@ -281,7 +281,9 @@ var (
 						if !r.Session.MustGet("safe_path_pass", false).Bool() {
 							if strings.HasPrefix(reqPath, "/api/") {
 								// Check if the request is an API token request
-								if claims, err := rbac2.JWT().ParseTokenByRequest(r); err == nil && claims != nil && claims.ApiToken {
+								// 只验签名不够：必须就是当前保存的 API_TOKEN，伪造或已作废的 Token 不能越过 SafePath
+								if claims, err := rbac2.JWT().ParseTokenByRequest(r); err == nil && claims != nil && claims.ApiToken &&
+									rbac2.IsCurrentApiToken(r.GetCtx(), r.Header.Get("Authorization")) {
 									return
 								}
 								resp := public.CodeMap[404]

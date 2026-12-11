@@ -185,9 +185,10 @@ func isValidDomain(domain string) bool {
 }
 
 // isValidIP Validate IP address format
+// 原正则会放过 999.1.1.1 这类非法地址，改用标准库解析
 func isValidIP(ip string) bool {
-	re := regexp.MustCompile(`^([0-9]{1,3}\.){3}[0-9]{1,3}$`)
-	return re.MatchString(ip)
+	_, err := parseIPv4(ip)
+	return err == nil
 }
 
 // ValidateDNSRecords Validate domain A record and SPF record
@@ -293,13 +294,22 @@ func (s *MultiIPDomainService) ApplyConfigs(ctx context.Context) (appliedConfigs
 	allActiveConfigs = make([]map[string]interface{}, 0, len(records))
 	for _, record := range records {
 		configMap := record.Map()
-		if configMap != nil {
-			allActiveConfigs = append(allActiveConfigs, configMap)
+		if configMap == nil {
+			continue
 		}
+
+		// 这些字段会写进 docker-compose / main.cf / master.cf，库里的值不可信，用前重新校验
+		if vErr := validateConfigRecord(configMap); vErr != nil {
+			g.Log().Errorf(ctx, "Skip invalid multi-IP config id=%v: %v", configMap["id"], vErr)
+			failedConfigs = append(failedConfigs, configMap)
+			continue
+		}
+
+		allActiveConfigs = append(allActiveConfigs, configMap)
 	}
 
 	if len(allActiveConfigs) == 0 {
-		return nil, nil, nil, nil
+		return nil, failedConfigs, nil, nil
 	}
 
 	// Get IDs from allActiveConfigs
@@ -335,7 +345,7 @@ func (s *MultiIPDomainService) ApplyConfigs(ctx context.Context) (appliedConfigs
 	//	warnings = append(warnings, "Error occurred while updating database status, but configuration files have taken effect.")
 	//}
 
-	return allActiveConfigs, nil, warnings, nil
+	return allActiveConfigs, failedConfigs, warnings, nil
 }
 
 // getPendingConfigIDs Get all configuration IDs whose status is not 'applied'
@@ -408,16 +418,14 @@ func addNewRules(ctx context.Context, dk *docker.DockerAPI, configs []SubnetIP) 
 	addedCount := 0
 
 	for _, config := range configs {
-		subnet := config.Subnet
-		outboundIP := config.OutboundIP
+		// 这条命令在宿主机上以 root 执行，subnet / outbound_ip 来自数据库：
+		// 必须校验成合法地址，并以 argv 执行，绝不能拼进 /bin/sh -c
+		cmd, err := snatAddCommand(config.Subnet, config.OutboundIP)
+		if err != nil {
+			g.Log().Errorf(ctx, "Skip invalid SNAT rule [%q -> %q]: %v", config.Subnet, config.OutboundIP, err)
+			continue
+		}
 
-		// Construct iptables SNAT rule
-		cmdStr := fmt.Sprintf(
-			`chroot /host_root /sbin/iptables -t nat -I POSTROUTING -s %s -j SNAT --to-source %s -m comment --comment "billionmail-outbound"`,
-			subnet, outboundIP,
-		)
-
-		cmd := []string{"/bin/sh", "-c", cmdStr}
 		result, err := dk.ExecHostCommand(ctx, cmd)
 		if err != nil || result.ExitCode != 0 {
 			// g.Log().Errorf(ctx, "Failed to add SNAT rule [%s -> %s]: %s", subnet, outboundIP, result.Output)
@@ -437,8 +445,7 @@ func deleteOldRules(ctx context.Context, dk *docker.DockerAPI) error {
 
 	// List rules in POSTROUTING chain with line numbers
 	listCmd := []string{
-		"/bin/sh", "-c",
-		`chroot /host_root /sbin/iptables -t nat -L POSTROUTING -n --line-numbers`,
+		"chroot", "/host_root", "/sbin/iptables", "-t", "nat", "-L", "POSTROUTING", "-n", "--line-numbers",
 	}
 	result, err := dk.ExecHostCommand(ctx, listCmd)
 	if err != nil || result.ExitCode != 0 {
@@ -448,7 +455,7 @@ func deleteOldRules(ctx context.Context, dk *docker.DockerAPI) error {
 
 	var ruleNumbers []int
 	lines := strings.Split(result.Output, "\n")
-	comment := "billionmail-outbound"
+	comment := snatRuleComment
 
 	// Scan all lines to find matching rules
 	for _, line := range lines {
@@ -493,8 +500,7 @@ func deleteOldRules(ctx context.Context, dk *docker.DockerAPI) error {
 
 	for _, num := range ruleNumbers {
 		deleteCmd := []string{
-			"/bin/sh", "-c",
-			fmt.Sprintf(`chroot /host_root /sbin/iptables -t nat -D POSTROUTING %d`, num),
+			"chroot", "/host_root", "/sbin/iptables", "-t", "nat", "-D", "POSTROUTING", strconv.Itoa(num),
 		}
 		result, err := dk.ExecHostCommand(ctx, deleteCmd)
 		if err != nil || result.ExitCode != 0 {

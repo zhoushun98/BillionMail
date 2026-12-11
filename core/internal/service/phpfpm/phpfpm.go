@@ -25,22 +25,23 @@ type PHPFpmHandlerConfig struct {
 // PHPFpmHandlerFactory creates a handler function for PHP-FPM.
 func PHPFpmHandlerFactory(config PHPFpmHandlerConfig) ghttp.HandlerFunc {
 	return func(r *ghttp.Request) {
-		// Get the requested file path
-		filePath := "/" + r.Get("any").String()
+		// 先规范化（去掉 %2f 解码出的尾斜杠、重复斜杠、. 与 ..），后面所有判断都基于规范化结果
+		filePath := cleanRequestPath(r.Get("any").String())
 
-		// If the file path contains "..", return 404 to prevent directory traversal
-		if strings.Contains(filePath, "..") {
+		// 配置、日志、源码库、隐藏文件等服务端目录：既不下载也不执行
+		if isForbiddenPath(filePath) {
 			r.Response.WriteHeader(404)
 			return
 		}
 
-		// Check if the file path is empty
-		if filePath == "/" {
-			filePath = "/index.php"
-		}
-
 		// Serve static files directly
 		if !strings.HasSuffix(filePath, ".php") {
+			// 只放行白名单里的静态资源扩展名，其余（.inc/.json/.md/无扩展名等）一律 404
+			if !isServableStatic(filePath) {
+				r.Response.WriteHeader(404)
+				return
+			}
+
 			// First, get the absolute path of the static directory
 			absFilePath, err := filepath.Abs(config.Static)
 

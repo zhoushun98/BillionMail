@@ -20,15 +20,20 @@ func InitDatabase() (err error) {
 		return fmt.Errorf("Read database password failed: %v", err)
 	}
 
+	// 账号和库名跟随 .env：harden-pgsql.sh 会把应用账号换成非超级用户 billionmail_app，
+	// 写死 billionmail 会让 core 拿新密码去登旧账号而连不上库
+	dbUser := public.MustGetDockerEnv("DBUSER", "billionmail")
+	dbName := public.MustGetDockerEnv("DBNAME", "billionmail")
+
 	// Setting database configuration
 	err = gdb.SetConfig(gdb.Config{
 		"default": gdb.ConfigGroup{
 			gdb.ConfigNode{
 				// Debug: true,
 				Host:             public.AbsPath(consts.POSTGRESQL_SOCK),
-				User:             "billionmail",
+				User:             dbUser,
 				Pass:             dbPass,
-				Name:             "billionmail",
+				Name:             dbName,
 				Type:             "pgsql",
 				Role:             "master",
 				MaxOpenConnCount: 100,

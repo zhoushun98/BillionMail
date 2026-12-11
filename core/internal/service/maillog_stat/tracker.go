@@ -25,7 +25,13 @@ func CampaignEventHandler(r *ghttp.Request, encStr string) {
 		CampaignId int    `json:"campaign_id" v:"required|min:1"`
 		Url        string `json:"url" v:"url"`
 	}{}
-	err := Decrypt(encStr, &data)
+	// 正常令牌只有几百字节，超长的直接拒绝，避免拿超大载荷消耗解密和查日志的开销
+	if len(encStr) > maxTrackingTokenLen {
+		r.Response.Write("Invalid -1")
+		return
+	}
+
+	signed, err := ParseTrackingToken(encStr, &data)
 	if err != nil {
 		r.Response.Write("Invalid -1")
 		return
@@ -36,6 +42,24 @@ func CampaignEventHandler(r *ghttp.Request, encStr string) {
 	if err != nil {
 		g.Log().Warning(ctx, "Validate campaign event data failed: ", err)
 		r.Response.Write("Invalid -2")
+		return
+	}
+
+	if data.Type == "click" && !isSafeRedirectURL(data.Url) {
+		r.Response.Write("Invalid -3")
+		return
+	}
+
+	// 升级前发出的旧链接没有签名，内容可被任意伪造：不写统计、不自动跳转
+	if !signed {
+		if data.Type == "open" {
+			writeTrackingPixel(r)
+			return
+		}
+
+		r.Response.Header().Set("Content-Type", "text/html; charset=utf-8")
+		r.Response.Header().Set("X-Robots-Tag", "noindex")
+		r.Response.Write(legacyClickPage(data.Url))
 		return
 	}
 
@@ -79,17 +103,7 @@ func CampaignEventHandler(r *ghttp.Request, encStr string) {
 		// Update contact activity when email is opened (user interaction)
 		contact_activity.UpdateActivityByEmailAndGroup(data.Recipient, groupId)
 
-		// Create a 1x1 transparent PNG image
-		img := image.NewRGBA(image.Rect(0, 0, 1, 1))
-		// Set the pixel to transparent
-		img.Set(0, 0, color.Transparent)
-		r.Response.Header().Set("Content-Type", "image/png")
-
-		err = png.Encode(r.Response.BufferWriter, img)
-
-		if err != nil {
-			g.Log().Error(ctx, "Failed to encode PNG: ", err)
-		}
+		writeTrackingPixel(r)
 
 		return
 	case "click":
@@ -131,6 +145,20 @@ func CampaignEventHandler(r *ghttp.Request, encStr string) {
 	}
 
 	r.Response.Write("Success")
+}
+
+// maxTrackingTokenLen 是 /pmta 令牌的长度上限。
+const maxTrackingTokenLen = 8192
+
+// writeTrackingPixel 输出 1x1 透明 PNG。
+func writeTrackingPixel(r *ghttp.Request) {
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.Transparent)
+	r.Response.Header().Set("Content-Type", "image/png")
+
+	if err := png.Encode(r.Response.BufferWriter, img); err != nil {
+		g.Log().Error(r.GetCtx(), "Failed to encode PNG: ", err)
+	}
 }
 
 type MailTracker struct {
@@ -186,7 +214,7 @@ func (t *MailTracker) GetTrackingURL(url string) string {
 		"url":         url,
 	}
 
-	return fmt.Sprintf("%s/%s", t.baseURL, Encrypt(data))
+	return fmt.Sprintf("%s/%s", t.baseURL, SignTrackingToken(data))
 }
 
 // AppendTrackingPixel appends a tracking pixel to the email HTML
@@ -218,7 +246,7 @@ func (t *MailTracker) GetTrackingPixel() string {
 		"message_id":  t.messageID,
 	}
 
-	return fmt.Sprintf("%s/%s", t.baseURL, Encrypt(data))
+	return fmt.Sprintf("%s/%s", t.baseURL, SignTrackingToken(data))
 }
 
 // IsModified checks if the HTML has been modified

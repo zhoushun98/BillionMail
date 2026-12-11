@@ -18,6 +18,14 @@ import (
 func (c *ControllerV1) SaveConfigFile(ctx context.Context, req *v1.SaveConfigFileReq) (res *v1.SaveConfigFileRes, err error) {
 	res = &v1.SaveConfigFileRes{}
 
+	// 原样写入 dovecot / postfix / rspamd 主配置等于允许在这些容器里以 root 执行任意命令
+	// （dovecot 的 executable、rspamd 的 lua 等指令），控制台界面也从未使用过这个接口。
+	// 默认关闭，确有需要时在 .env 里设置 ALLOW_SERVICE_CONFIG_EDIT=1 再重建 core。
+	if !serviceConfigEditEnabled() {
+		res.SetError(gerror.New(public.LangCtx(ctx, "Editing service configuration via API is disabled")))
+		return res, nil
+	}
+
 	var configPath string
 	serviceType := strings.ToLower(req.ServiceType)
 	switch {
@@ -69,4 +77,14 @@ func (c *ControllerV1) SaveConfigFile(ctx context.Context, req *v1.SaveConfigFil
 
 	res.SetSuccess(public.LangCtx(ctx, "The configuration file was saved successfully"))
 	return
+}
+
+// serviceConfigEditEnabled 只有显式设置 ALLOW_SERVICE_CONFIG_EDIT=1 才开放配置写入。
+func serviceConfigEditEnabled() bool {
+	v := os.Getenv("ALLOW_SERVICE_CONFIG_EDIT")
+	if v == "" {
+		v = public.MustGetDockerEnv("ALLOW_SERVICE_CONFIG_EDIT", "")
+	}
+
+	return strings.TrimSpace(v) == "1"
 }
