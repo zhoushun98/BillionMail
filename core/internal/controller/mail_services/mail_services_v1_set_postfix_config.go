@@ -4,6 +4,7 @@ import (
 	"billionmail-core/api/mail_services/v1"
 	"billionmail-core/internal/consts"
 	docker "billionmail-core/internal/service/dockerapi"
+	"billionmail-core/internal/service/mail_service"
 	"billionmail-core/internal/service/public"
 	"context"
 	"github.com/gogf/gf/v2/errors/gerror"
@@ -18,7 +19,8 @@ var setPostfixConfigLocker = gmutex.New()
 func (c *ControllerV1) SetPostfixConfig(ctx context.Context, req *v1.SetPostfixConfigReq) (res *v1.SetPostfixConfigRes, err error) {
 	res = &v1.SetPostfixConfigRes{}
 
-	if req.Key == "" || req.Value == "" {
+	value := strings.TrimSpace(req.Value)
+	if req.Key == "" || value == "" {
 		res.SetError(gerror.New(public.LangCtx(ctx, "key and value required")))
 		return res, nil
 	}
@@ -37,6 +39,13 @@ func (c *ControllerV1) SetPostfixConfig(ctx context.Context, req *v1.SetPostfixC
 		res.SetError(gerror.Newf(public.LangCtx(ctx, "config key not allowed to modify: {}", req.Key)))
 		return res, nil
 	}
+
+	// 值会原样写进 main.cf，带换行就能追加任意 Postfix 参数，写文件前必须校验
+	if err := mail_service.ValidatePostfixTimeValue(req.Key, value); err != nil {
+		res.SetError(gerror.New(public.LangCtx(ctx, "Invalid postfix config value: {}", err.Error())))
+		return res, nil
+	}
+
 	setPostfixConfigLocker.Lock()
 	defer setPostfixConfigLocker.Unlock()
 
@@ -69,7 +78,7 @@ func (c *ControllerV1) SetPostfixConfig(ctx context.Context, req *v1.SetPostfixC
 		}
 		key := strings.TrimSpace(parts[0])
 		if key == req.Key {
-			lines[i] = req.Key + " = " + req.Value
+			lines[i] = req.Key + " = " + value
 			found = true
 			break // Found and replaced, no need to continue loop
 		}
@@ -79,7 +88,7 @@ func (c *ControllerV1) SetPostfixConfig(ctx context.Context, req *v1.SetPostfixC
 		if len(lines) > 0 && lines[len(lines)-1] != "" {
 			lines = append(lines, "")
 		}
-		lines = append(lines, req.Key+" = "+req.Value)
+		lines = append(lines, req.Key+" = "+value)
 	}
 
 	err = ioutil.WriteFile(postfixCfgPath, []byte(strings.Join(lines, "\n")), 0644)
@@ -108,7 +117,7 @@ func (c *ControllerV1) SetPostfixConfig(ctx context.Context, req *v1.SetPostfixC
 	// Operation Log
 	_ = public.WriteLog(ctx, public.LogParams{
 		Type: consts.LOGTYPE.Settings,
-		Log:  "Set postfix config [" + req.Key + "] = [" + req.Value + "] successfully",
+		Log:  "Set postfix config [" + req.Key + "] = [" + value + "] successfully",
 	})
 
 	res.SetSuccess(public.LangCtx(ctx, "set postfix config success"))

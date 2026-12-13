@@ -26,7 +26,7 @@ func (c *ControllerV1) SetReverseProxyDomain(ctx context.Context, req *v1.SetRev
 	// Test connectivity to https://<domain>/api/languages/get
 	testUrl := fmt.Sprintf("%s/api/languages/get", domain)
 	var respData map[string]interface{}
-	err = public.HttpGetJson(testUrl, 5, &respData)
+	err = public.HttpGetJsonAllowSelfSigned(testUrl, 5, &respData)
 	if err != nil {
 		res.SetError(gerror.New(public.LangCtx(ctx, "Failed to connect to reverse proxy domain: {}", err.Error())))
 		return res, nil

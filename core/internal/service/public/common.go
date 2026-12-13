@@ -272,17 +272,26 @@ func ReturnDefault(data interface{}) api_v1.StandardRes {
 	return api_v1.StandardRes{Success: false, Code: 200, Msg: "ok", Data: data}
 }
 
+// maxHttpResponseBody 外部 HTTP 响应最多读取的字节数，防止对端返回超大/无限响应把内存打满
+const maxHttpResponseBody = 16 << 20
+
 // Get HTTP client object
+// 默认校验证书：以前一律 InsecureSkipVerify，中间人可以篡改 AI 抓取的站点资料、伪造 302 把请求引向内网。
 func GetHttpClient(timeout int) *http.Client {
+	return newHttpClient(timeout, false)
+}
+
+func newHttpClient(timeout int, allowSelfSigned bool) *http.Client {
 	tr := &http.Transport{
-		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, // Skip certificate verification
-		DisableKeepAlives: true,                                  // Disable connection pooling
+		DisableKeepAlives: true, // Disable connection pooling
 	}
-	HttpClient := &http.Client{
+	if allowSelfSigned {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	return &http.Client{
 		Timeout:   time.Duration(timeout) * time.Second, // Set timeout
 		Transport: tr,
 	}
-	return HttpClient
 }
 
 // Native HTTP POST request
@@ -293,7 +302,7 @@ func HttpPostSrc(url string, data url.Values, timeout int) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
-	context, err := io.ReadAll(resp.Body)
+	context, err := io.ReadAll(io.LimitReader(resp.Body, maxHttpResponseBody))
 	if err != nil {
 		return "", err
 	}
@@ -302,27 +311,36 @@ func HttpPostSrc(url string, data url.Values, timeout int) (string, error) {
 
 // Native HTTP GET request
 func HttpGetSrc(url string, timeout int) (respBody string, err error) {
-	client := GetHttpClient(timeout)
+	return httpGetSrc(GetHttpClient(timeout), url)
+}
+
+func httpGetSrc(client *http.Client, url string) (respBody string, err error) {
 	resp, err := client.Get(url)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 
-	// Check status code
-	if resp.StatusCode < http.StatusOK && resp.StatusCode >= http.StatusMultipleChoices {
-		err = fmt.Errorf("http get error: %s", resp.Status)
-	}
-
-	var bs []byte
-	bs, err = io.ReadAll(resp.Body)
+	bs, err := io.ReadAll(io.LimitReader(resp.Body, maxHttpResponseBody))
 	if err != nil {
-		return
+		return "", err
 	}
 
-	respBody = string(bs)
+	// 以前写成 < 200 && >= 300，永远不成立，而且 err 随后又被 ReadAll 的返回值覆盖
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return string(bs), fmt.Errorf("http get error: %s", resp.Status)
+	}
 
-	return
+	return string(bs), nil
+}
+
+// HttpGetJsonAllowSelfSigned 只用于探测本机的反代域名：申请正式证书之前它可能还是自签名证书
+func HttpGetJsonAllowSelfSigned(url string, timeout int, pointer interface{}) error {
+	respBody, err := httpGetSrc(newHttpClient(timeout, true), url)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal([]byte(respBody), pointer)
 }
 
 // Send GET request and return JSON data
@@ -698,6 +716,21 @@ func WriteFile(filename string, context string) (bool, error) {
 
 	fd.WriteString(context)
 	return true, nil
+}
+
+// WritePrivateFile 写私钥等敏感文件：新建为 0600，已存在的文件也收紧到 0600
+// （O_TRUNC 打开已有文件不会改权限，以前私钥都是 0644 全员可读）
+func WritePrivateFile(filename string, content string) error {
+	fd, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	defer fd.Close()
+	if err = fd.Chmod(0600); err != nil {
+		return err
+	}
+	_, err = fd.WriteString(content)
+	return err
 }
 
 // Write file bytes
@@ -2423,8 +2456,9 @@ func DockerEnv(envName string) (envVal string, err error) {
 			return true
 		}
 
-		// Split by =
-		env := strings.Split(row, "=")
+		// 只按第一个 = 切分：值里含 = 时（如 base64 口令）以前会被读成空串，
+		// SafePath 因此整体失效、ADMIN_PASSWORD 在重启时被重置
+		env := strings.SplitN(row, "=", 2)
 		if len(env) == 2 {
 			if strings.TrimSpace(env[0]) == envName {
 				envVal = strings.TrimSpace(env[1])
@@ -2457,6 +2491,12 @@ func SetDockerEnv(envName string, envVal string) (err error) {
 		return
 	}
 
+	// 键或值里的换行会往 .env 追加任意变量
+	if envName == "" || strings.ContainsAny(envName, "\r\n\x00= \t") || strings.ContainsAny(envVal, "\r\n\x00") {
+		err = fmt.Errorf("invalid character in environment variable %q", envName)
+		return
+	}
+
 	rows := make([]string, 0, 256)
 	updated := false
 
@@ -2477,8 +2517,7 @@ func SetDockerEnv(envName string, envVal string) (err error) {
 			return true
 		}
 
-		// Split by =
-		env := strings.Split(row, "=")
+		env := strings.SplitN(row, "=", 2)
 		if len(env) == 2 {
 			if strings.TrimSpace(env[0]) == envName {
 				row = fmt.Sprintf("%s=%s", envName, envVal)
@@ -2494,7 +2533,7 @@ func SetDockerEnv(envName string, envVal string) (err error) {
 		rows = append(rows, fmt.Sprintf("%s=%s", envName, envVal))
 	}
 
-	fmt.Println(rows)
+	// 以前这里 fmt.Println(rows) 把整个 .env（含 DBPASS、REDISPASS、ADMIN_PASSWORD）打进 docker logs
 
 	// Write environment to ../.env
 	_, err = WriteFile(envFile, strings.Join(rows, "\n"))

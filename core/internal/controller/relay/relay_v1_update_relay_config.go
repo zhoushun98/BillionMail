@@ -27,6 +27,30 @@ func (c *ControllerV1) UpdateRelayConfig(ctx context.Context, req *v1.UpdateRela
 		return res, nil
 	}
 
+	// 校验更新后实际生效的值（未提交的字段沿用库里的值）：这些字段会被拼进 postfix 的
+	// master.cf / sasl_passwd，带换行就能注入额外的服务或认证条目
+	fields := relay.RelayFields{
+		RelayHost:     relayInfo["relay_host"].String(),
+		RelayPort:     relayInfo["relay_port"].String(),
+		HeloName:      relayInfo["helo_name"].String(),
+		AuthUser:      req.AuthUser,
+		AuthPassword:  req.AuthPassword,
+		SenderDomains: req.SenderDomains,
+	}
+	if req.RelayHost != "" {
+		fields.RelayHost = req.RelayHost
+	}
+	if req.RelayPort != "" {
+		fields.RelayPort = req.RelayPort
+	}
+	if req.HeloName != "" {
+		fields.HeloName = req.HeloName
+	}
+	if vErr := relay.ValidateRelayConfig(fields); vErr != nil {
+		res.SetError(gerror.New(public.LangCtx(ctx, "Invalid relay configuration: {}", vErr.Error())))
+		return res, nil
+	}
+
 	updateTime := int(time.Now().Unix())
 	updateData := g.Map{
 		"update_time": updateTime,

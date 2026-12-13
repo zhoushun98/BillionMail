@@ -168,7 +168,7 @@ func ApplyCertToService(domain, crtPem, keyPem string) (err error) {
 			return err
 		}
 
-		_, err = public.WriteFile(public.AbsPath(filepath.Join(consts.SSL_PATH, "key.pem")), keyPem)
+		err = public.WritePrivateFile(public.AbsPath(filepath.Join(consts.SSL_PATH, "key.pem")), keyPem)
 
 		if err != nil {
 			return err
@@ -186,7 +186,7 @@ func ApplyCertToService(domain, crtPem, keyPem string) (err error) {
 			return err
 		}
 
-		_, err = public.WriteFile(public.AbsPath(ketPath), keyPem)
+		err = public.WritePrivateFile(public.AbsPath(ketPath), keyPem)
 
 		if err != nil {
 			return err
@@ -205,7 +205,7 @@ func ApplyCertToConsole(crtPem, keyPem string) (err error) {
 		return err
 	}
 
-	_, err = public.WriteFile(public.AbsPath(filepath.Join(consts.SSL_PATH, "key.pem")), keyPem)
+	err = public.WritePrivateFile(public.AbsPath(filepath.Join(consts.SSL_PATH, "key.pem")), keyPem)
 
 	if err != nil {
 		return err

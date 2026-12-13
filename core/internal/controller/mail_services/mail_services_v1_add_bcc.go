@@ -15,6 +15,12 @@ import (
 func (c *ControllerV1) AddBcc(ctx context.Context, req *v1.AddBccReq) (res *v1.AddBccRes, err error) {
 	res = &v1.AddBccRes{}
 
+	// 地址和转发目标会原样写进 postfix 抄送映射文件，必须是合法的邮箱/域名
+	if err := mail_service.ValidateBccRule(req.Address, req.Goto); err != nil {
+		res.SetError(gerror.New(public.LangCtx(ctx, "Invalid bcc rule: {}", err.Error())))
+		return res, nil
+	}
+
 	count, err := g.DB().Model("bm_bcc").
 		Where("type", req.Type).
 		Where("address", req.Address).

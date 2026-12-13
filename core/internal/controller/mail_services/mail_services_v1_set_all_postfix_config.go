@@ -4,6 +4,7 @@ import (
 	"billionmail-core/api/mail_services/v1"
 	"billionmail-core/internal/consts"
 	docker "billionmail-core/internal/service/dockerapi"
+	"billionmail-core/internal/service/mail_service"
 	"billionmail-core/internal/service/public"
 	"context"
 	"github.com/gogf/gf/v2/errors/gerror"
@@ -35,12 +36,17 @@ func (c *ControllerV1) SetAllPostfixConfig(ctx context.Context, req *v1.SetAllPo
 
 	v := reflect.ValueOf(req).Elem()
 	for field, key := range fieldToKey {
-		val := v.FieldByName(field).String()
-		if strings.TrimSpace(val) == "" {
+		val := strings.TrimSpace(v.FieldByName(field).String())
+		if val == "" {
 			skipped = append(skipped, key)
 			continue
 		}
-		validConfigs[key] = strings.TrimSpace(val)
+		// 值会原样写进 main.cf，带换行就能追加任意 Postfix 参数；任何一项不合法都整体拒绝、不写文件
+		if err := mail_service.ValidatePostfixTimeValue(key, val); err != nil {
+			res.SetError(gerror.New(public.LangCtx(ctx, "Invalid postfix config value: {}", err.Error())))
+			return res, nil
+		}
+		validConfigs[key] = val
 	}
 
 	if len(validConfigs) == 0 {

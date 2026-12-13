@@ -16,6 +16,19 @@ import (
 func (c *ControllerV1) CreateRelayConfig(ctx context.Context, req *v1.CreateRelayConfigReq) (res *v1.CreateRelayConfigRes, err error) {
 	res = &v1.CreateRelayConfigRes{}
 
+	// 这些字段会被拼进 postfix 的 master.cf / sasl_passwd，带换行就能注入额外的服务或认证条目，入库前必须校验
+	if vErr := relay.ValidateRelayConfig(relay.RelayFields{
+		RelayHost:     req.RelayHost,
+		RelayPort:     req.RelayPort,
+		HeloName:      req.HeloName,
+		AuthUser:      req.AuthUser,
+		AuthPassword:  req.AuthPassword,
+		SenderDomains: req.SenderDomains,
+	}); vErr != nil {
+		res.SetError(gerror.New(public.LangCtx(ctx, "Invalid relay configuration: {}", vErr.Error())))
+		return res, nil
+	}
+
 	if len(req.SenderDomains) > 0 {
 
 		var domains []string

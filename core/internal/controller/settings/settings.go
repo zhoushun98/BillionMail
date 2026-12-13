@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -181,6 +183,50 @@ func parseInt(s string, defaultValue int) int {
 	return defaultValue
 }
 
+// envStyleConfigKeys 把 .env 风格的键名（小写后）映射到接口使用的配置键，
+// 让 validateConfigValue 不管调用方传哪种写法、什么大小写，都落到同一条专门规则上。
+var envStyleConfigKeys = map[string]string{
+	"safepath":        "safe_path",
+	"dbname":          "db_name",
+	"dbuser":          "db_user",
+	"dbpass":          "db_pass",
+	"redispass":       "redis_pass",
+	"smtp_port":       "smtp",
+	"smtps_port":      "smtps",
+	"submission_port": "submission",
+	"imap_port":       "imap",
+	"imaps_port":      "imaps",
+	"pop_port":        "pop",
+	"pops_port":       "pops",
+	"http_port":       "http",
+	"https_port":      "https",
+	"tz":              "timezone",
+	"fail2ban_init":   "fail2ban",
+}
+
+var (
+	safePathPattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{4,64}$`)
+	dbIdentPattern    = regexp.MustCompile(`^[A-Za-z0-9_]{1,63}$`)
+	plainPortsPattern = regexp.MustCompile(`^[0-9]{1,5}$`)
+)
+
+// isSecretConfigKey 这些配置的值不能出现在操作日志里
+func isSecretConfigKey(key string) bool {
+	switch canonicalConfigKey(key) {
+	case "admin_password", "db_pass", "redis_pass", "safe_path":
+		return true
+	}
+	return false
+}
+
+func canonicalConfigKey(key string) string {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if mapped, ok := envStyleConfigKeys[k]; ok {
+		return mapped
+	}
+	return k
+}
+
 // validateConfigValue
 func validateConfigValue(key, value string) error {
 	// Basic length check
@@ -188,8 +234,9 @@ func validateConfigValue(key, value string) error {
 		return fmt.Errorf("configuration value too long, maximum 1024 characters")
 	}
 
-	switch key {
-	case "ADMIN_USERNAME", "admin_username":
+	// 以前按原始 key 做 switch，Timezone、Retention_Days 这类大小写变体会绕过专门规则
+	switch canonicalConfigKey(key) {
+	case "admin_username":
 		// Admin username: allowed letters, numbers, underscores, length 4-32
 		if len(value) < 4 || len(value) > 32 {
 			return fmt.Errorf("admin username length must be between 4-32")
@@ -198,46 +245,66 @@ func validateConfigValue(key, value string) error {
 			return fmt.Errorf("admin username can only contain letters, numbers and underscores")
 		}
 
-	case "ADMIN_PASSWORD", "admin_password":
-		if len(value) < 4 {
-			return fmt.Errorf("password length must be at least 4 characters")
+	case "admin_password":
+		if len(value) < 8 || len(value) > 128 {
+			return fmt.Errorf("password length must be between 8-128 characters")
 		}
 
-	case "BILLIONMAIL_HOSTNAME", "billionmail_hostname":
+	case "billionmail_hostname":
 		// Hostname: allowed letters, numbers, dots, hyphens
 		if !public.IsValidHostname(value) {
 			return fmt.Errorf("hostname format is incorrect")
 		}
 
-	case "SMTP_PORT", "SMTPS_PORT", "SUBMISSION_PORT", "IMAP_PORT", "IMAPS_PORT", "POP_PORT", "POPS_PORT", "HTTP_PORT", "HTTPS_PORT", "REDIS_PORT",
-		"smtp", "smtps", "submission", "imap", "imaps", "pop", "pops", "http", "https", "redis_port":
+	case "smtp", "smtps", "submission", "imap", "imaps", "pop", "pops", "http", "https", "redis_port":
 		// Port: 1-65535
-		port := public.ParseInt(value)
-		if port < 1 || port > 65535 {
+		port, err := strconv.Atoi(value)
+		if err != nil || !plainPortsPattern.MatchString(value) || port < 1 || port > 65535 {
 			return fmt.Errorf("port must be between 1-65535")
 		}
 
-	case "IPV4_NETWORK", "ipv4_network":
+	case "ipv4_network":
 		// IPv4 network: CIDR format
 		if !public.IsValidCIDR(value) {
 			return fmt.Errorf("IPv4 network format is incorrect, please use CIDR format (e.g. 192.168.1.0/24)")
 		}
 
-	case "TZ", "timezone":
+	case "timezone":
 		// Timezone: check if it is a valid timezone
 		if !public.IsValidTimezone(value) {
 			return fmt.Errorf("invalid timezone")
 		}
 
-	case "FAIL2BAN_INIT", "fail2ban":
+	case "fail2ban":
 		// fail2ban: only allowed y/n or 1/0
 		if value != "y" && value != "n" && value != "1" && value != "0" {
 			return fmt.Errorf("fail2ban value can only be y/n or 1/0")
 		}
-	case "RETENTION_DAYS", "retention_days":
-		// retention_days: must be a number
-		if _, err := strconv.Atoi(value); err != nil {
-			return fmt.Errorf("retention_days must be a number")
+
+	case "retention_days":
+		days, err := strconv.Atoi(value)
+		if err != nil || days < 1 || days > 3650 {
+			return fmt.Errorf("retention_days must be a number between 1-3650")
+		}
+
+	case "safe_path":
+		if !safePathPattern.MatchString(value) {
+			return fmt.Errorf("safe path can only contain letters, numbers, '-' and '_', length 4-64")
+		}
+
+	case "ip_whitelist_enable":
+		if value != "true" && value != "false" {
+			return fmt.Errorf("ip_whitelist_enable can only be true or false")
+		}
+
+	case "db_name", "db_user":
+		if !dbIdentPattern.MatchString(value) {
+			return fmt.Errorf("database name/user can only contain letters, numbers and '_'")
+		}
+
+	case "db_pass", "redis_pass":
+		if len(value) < 8 || len(value) > 128 {
+			return fmt.Errorf("password length must be between 8-128 characters")
 		}
 	}
 

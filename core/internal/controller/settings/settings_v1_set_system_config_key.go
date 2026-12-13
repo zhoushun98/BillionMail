@@ -67,10 +67,16 @@ func (c *ControllerV1) SetSystemConfigKey(ctx context.Context, req *v1.SetSystem
 
 	})
 
+	// 口令、安全入口等不写进操作日志（以前日志正文就是 "ADMIN_PASSWORD changed to <明文>"）
+	logValue, logData := req.Value, interface{}(req)
+	if isSecretConfigKey(req.Key) {
+		logValue = "***"
+		logData = g.Map{"key": req.Key}
+	}
 	_ = public.WriteLog(ctx, public.LogParams{
 		Type: consts.LOGTYPE.Settings,
-		Log:  "Changed the configuration successfully: " + envKey + " changed to " + req.Value,
-		Data: req,
+		Log:  "Changed the configuration successfully: " + envKey + " changed to " + logValue,
+		Data: logData,
 	})
 
 	res.SetSuccess(public.LangCtx(ctx, "Configuration updated successfully"))

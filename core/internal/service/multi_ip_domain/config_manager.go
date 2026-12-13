@@ -724,7 +724,9 @@ func (m *ConfigManager) updateMainCf(ctx context.Context, configs []map[string]i
 			}
 
 			// Replace configuration line
-			newContentStr := senderRelayRegex.ReplaceAllString(contentStr, "sender_dependent_relayhost_maps = "+newValue)
+			// 现有值里常有 $config_directory 之类的 Postfix 变量，必须按字面替换，
+			// ReplaceAllString 会把 $xxx 当成正则分组引用替换成空串
+			newContentStr := senderRelayRegex.ReplaceAllLiteralString(contentStr, "sender_dependent_relayhost_maps = "+newValue)
 
 			// Write back to file
 			if err := ioutil.WriteFile(PostfixMainCfPath, []byte(newContentStr), 0644); err != nil {
@@ -767,7 +769,8 @@ func (m *ConfigManager) updateMasterCf(ctx context.Context, configs []map[string
 
 	re := regexp.MustCompile(`(?s)` + masterCfBlockMarkerStart + `.*?` + masterCfBlockMarkerEnd)
 	if re.MatchString(contentStr) {
-		contentStr = re.ReplaceAllString(contentStr, blockBuilder.String())
+		// 配置块是数据不是替换模板，按字面替换，避免其中的 $ 被当成分组引用
+		contentStr = re.ReplaceAllLiteralString(contentStr, blockBuilder.String())
 	} else {
 		contentStr += "\n" + blockBuilder.String()
 	}

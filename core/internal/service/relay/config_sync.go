@@ -31,6 +31,9 @@ var (
 	postfixContainerName       = consts.SERVICES.Postfix
 	senderRelayMapsPrimaryFile = "/conf/sender_relay_maps_primary"
 	saslPasswdPrimaryFile      = "/conf/sasl_passwd_primary"
+
+	// decryptRelayPassword 生成 sasl_passwd 时解密中继密码，测试里替换掉以免依赖数据库
+	decryptRelayPassword = DecryptPassword
 )
 
 func GetRelayEncryptionKey() (string, error) {
@@ -448,6 +451,10 @@ func SyncRelayConfigsToPostfix(ctx context.Context) error {
 			return gerror.Wrap(err, "Failed to query active relay configurations")
 		}
 
+		// 写 master.cf / sasl_passwd 之前逐条复核库里的数据，不合法的整条跳过，
+		// 也不为它生成 transport 映射（避免映射到 master.cf 里不存在的服务）
+		activeConfigs = filterValidRelayConfigs(ctx, activeConfigs)
+
 		// Update SMTP service name mapping
 		if err := updateSmtpServiceMappings(ctx, activeConfigs); err != nil {
 
@@ -519,6 +526,12 @@ func updatePostfixMasterCf(ctx context.Context, configs []*entity.BmRelayConfig)
 	//  If there are active configurations, create service lines for each configuration
 	if len(configs) > 0 {
 		for _, config := range configs {
+			// helo_name 会拼进 -o smtp_helo_name=...，带换行就能新增任意服务，写文件前再复核一次
+			if err := validateStoredRelayConfig(config); err != nil {
+				g.Log().Warningf(ctx, "Skip invalid relay configuration ID %d in master.cf: %v", config.Id, err)
+				continue
+			}
+
 			smtpName := generateSmtpServiceName(config)
 
 			// Configure HELO name
@@ -636,9 +649,17 @@ func generateRelayPwdFiles(ctx context.Context, configs []*entity.BmRelayConfig)
 			}
 
 			// Decrypt password
-			decryptedPass, err := DecryptPassword(ctx, config.AuthPassword)
+			decryptedPass, err := decryptRelayPassword(ctx, config.AuthPassword)
 			if err != nil {
 				g.Log().Warningf(ctx, "Decryption of password for configuration ID %d failed, skipping this configuration: %v", config.Id, err)
+				continue
+			}
+
+			// sasl_passwd 按行解析，主机、端口、用户名、解密后的密码任何一个带换行都能注入额外条目
+			fields := storedRelayFields(config)
+			fields.AuthPassword = decryptedPass
+			if err := ValidateRelayConfig(fields); err != nil {
+				g.Log().Warningf(ctx, "Skip invalid relay configuration ID %d in sasl_passwd: %v", config.Id, err)
 				continue
 			}
 

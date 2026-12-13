@@ -4,9 +4,11 @@ import (
 	"billionmail-core/internal/consts"
 	"billionmail-core/internal/service/public"
 	"context"
+	"fmt"
 	"github.com/gogf/gf/os/gtimer"
 	"github.com/gogf/gf/v2/os/gfile"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -109,48 +111,58 @@ func updateEnvMap(envMap map[string]string, req *v1.SetSystemConfigReq) bool {
 }
 
 // saveEnvFile Save the environment variable to the file
+//
+// 只改值确实变化的行，其余行（注释、带引号的值）原样保留。任何键或值含回车/换行/空字符
+// 都整体拒绝、不动文件——否则一个值就能往 .env 追加任意变量（如 ALLOW_SERVICE_CONFIG_EDIT=1）。
 func saveEnvFile(envMap map[string]string) error {
-	// 1. Read the original file content
+	for k, v := range envMap {
+		if k == "" || strings.ContainsAny(k, "\r\n\x00= \t") || strings.ContainsAny(v, "\r\n\x00") {
+			return fmt.Errorf("invalid character in environment variable %q", k)
+		}
+	}
+
 	content, err := os.ReadFile(envPath)
 	if err != nil {
 		return err
 	}
 
-	// 2. Process by line
-	var newLines []string
 	lines := strings.Split(string(content), "\n")
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		// Keep comment lines and empty lines
-		if line == "" || strings.HasPrefix(line, "#") {
-			newLines = append(newLines, line)
+	seen := make(map[string]bool, len(envMap))
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-
-		// Parse key-value pairs
-		parts := strings.SplitN(line, "=", 2)
+		parts := strings.SplitN(trimmed, "=", 2)
 		if len(parts) != 2 {
-			newLines = append(newLines, line)
 			continue
 		}
-
 		key := strings.TrimSpace(parts[0])
-		// If envMap has this key, update the value
-		if val, ok := envMap[key]; ok {
+		val, ok := envMap[key]
+		if !ok {
+			continue
+		}
+		seen[key] = true
+		if strings.Trim(strings.TrimSpace(parts[1]), `"'`) == val {
+			continue
+		}
+		lines[i] = key + "=" + val
+	}
 
-			newLines = append(newLines, key+"="+val)
-			delete(envMap, key) // Mark as processed
+	var extra []string
+	for k, v := range envMap {
+		if !seen[k] {
+			extra = append(extra, k+"="+v)
+		}
+	}
+	if len(extra) > 0 {
+		sort.Strings(extra)
+		if n := len(lines); n > 0 && lines[n-1] == "" {
+			lines = append(append(lines[:n-1], extra...), "")
 		} else {
-			newLines = append(newLines, line)
+			lines = append(lines, extra...)
 		}
 	}
 
-	// 3. Add new key-value pairs in envMap
-	for k, v := range envMap {
-		newLines = append(newLines, k+"="+v)
-	}
-
-	// 4. Write to file
-	return gfile.PutContents(envPath, strings.Join(newLines, "\n"))
+	return gfile.PutContents(envPath, strings.Join(lines, "\n"))
 }

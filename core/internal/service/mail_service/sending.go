@@ -96,8 +96,48 @@ type EmailSender struct {
 	Password  string       `json:"password" v:"required"` // SMTP password
 	SNI       string       `json:"sni"`                   // SNI for TLS
 	client    *smtp.Client // persistent SMTP client connection
+	conn      net.Conn     // 底层 TCP 连接，关闭时用来给 QUIT 设期限
 	mutex     sync.Mutex   // mutex for thread safety
 	connected bool         // connection status
+}
+
+// SMTP 建连的超时：拨号最多 15 秒，连上后到认证完成（问候、EHLO、STARTTLS、AUTH）最多 30 秒。
+// 以前 smtp.Dial / tls.Dial 没有任何超时，对端只建连不说话时，连接测试接口和发信协程会一直挂住。
+// 握手完成后清除期限，复用的长连接发信不受影响。测试里会缩短这两个值。
+var (
+	smtpDialTimeout      = 15 * time.Second
+	smtpHandshakeTimeout = 30 * time.Second
+)
+
+// dialSMTPConn 建立 TCP 连接，并给握手阶段设置截止时间
+func dialSMTPConn(addr string) (net.Conn, error) {
+	conn, err := (&net.Dialer{Timeout: smtpDialTimeout}).Dial("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+
+	if err = conn.SetDeadline(time.Now().Add(smtpHandshakeTimeout)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	return conn, nil
+}
+
+// isLocalSMTPHost 判断是否为本机或 compose 内部的 postfix 容器。
+// core 发信默认走 postfix:25 并用 AUTH PLAIN 认证，流量不出 docker 网络，保留原有的明文认证。
+func isLocalSMTPHost(host string) bool {
+	if strings.EqualFold(host, "postfix") || strings.EqualFold(host, "localhost") {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// hasCredentials 没有任何凭据时不发 AUTH（无认证中继），也就不存在明文泄露凭据的问题
+func (e *EmailSender) hasCredentials() bool {
+	return e.UserName != "" || e.Password != ""
 }
 
 type customAuth struct {
@@ -105,6 +145,12 @@ type customAuth struct {
 }
 
 func (a *customAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	// 以前在 25 端口无条件明文发送 AUTH PLAIN，连外部服务器时账号密码会被链路上的任何人截获。
+	// 现在只有 TLS 已建立，或对方是本机 / 内部 postfix 容器时才发送。
+	if !server.TLS && !isLocalSMTPHost(server.Name) {
+		return "", nil, fmt.Errorf("refusing to send credentials to %s over an unencrypted connection: the server does not offer STARTTLS", server.Name)
+	}
+
 	return "PLAIN", []byte("\x00" + a.Username + "\x00" + a.Password), nil
 }
 
@@ -196,6 +242,7 @@ func (e *EmailSender) Connect() error {
 	if err != nil {
 		e.connected = false
 		e.client = nil
+		e.conn = nil
 		return err
 	}
 
@@ -203,14 +250,24 @@ func (e *EmailSender) Connect() error {
 	return nil
 }
 
-// connectWithSSL establishes a secure SMTP connection
-func (e *EmailSender) connectWithSSL() error {
-	conn, err := tls.Dial("tcp", net.JoinHostPort(e.Host, e.Port), &tls.Config{
+func (e *EmailSender) tlsConfig() *tls.Config {
+	return &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: true,
 		ServerName:         e.SNI,
-	})
+	}
+}
+
+// connectWithSSL establishes a secure SMTP connection
+func (e *EmailSender) connectWithSSL() error {
+	rawConn, err := dialSMTPConn(net.JoinHostPort(e.Host, e.Port))
 	if err != nil {
+		return fmt.Errorf("TLS dial: %w", err)
+	}
+
+	conn := tls.Client(rawConn, e.tlsConfig())
+	if err = conn.Handshake(); err != nil {
+		_ = rawConn.Close()
 		return fmt.Errorf("TLS dial: %w", err)
 	}
 
@@ -220,34 +277,76 @@ func (e *EmailSender) connectWithSSL() error {
 		return fmt.Errorf("new SMTP client: %w", err)
 	}
 
-	auth := smtp.PlainAuth("", e.UserName, e.Password, e.Host)
-	if err = client.Auth(auth); err != nil {
+	// 显式 EHLO，让它也落在握手期限内（与自动发送的 EHLO localhost 相同）
+	if err = client.Hello("localhost"); err != nil {
 		client.Close()
-		return fmt.Errorf("SMTP auth: %w", err)
+		return fmt.Errorf("SMTP hello: %w", err)
 	}
 
+	if e.hasCredentials() {
+		auth := smtp.PlainAuth("", e.UserName, e.Password, e.Host)
+		if err = client.Auth(auth); err != nil {
+			client.Close()
+			return fmt.Errorf("SMTP auth: %w", err)
+		}
+	}
+
+	// 握手完成，清除期限：长连接后续发信不能被它打断
+	_ = rawConn.SetDeadline(time.Time{})
 	e.client = client
+	e.conn = rawConn
 
 	return nil
 }
 
 // connectPlain establishes a plain SMTP connection
 func (e *EmailSender) connectPlain() error {
-	client, err := smtp.Dial(net.JoinHostPort(e.Host, e.Port))
+	conn, err := dialSMTPConn(net.JoinHostPort(e.Host, e.Port))
 	if err != nil {
 		return fmt.Errorf("SMTP dial: %w", err)
 	}
 
+	client, err := smtp.NewClient(conn, e.Host)
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("SMTP dial: %w", err)
+	}
+
+	if err = e.startPlainSession(client); err != nil {
+		client.Close()
+		return err
+	}
+
+	// 握手完成，清除期限：长连接后续发信不能被它打断（STARTTLS 后的 TLS 连接也建立在这条连接上）
+	_ = conn.SetDeadline(time.Time{})
+	e.client = client
+	e.conn = conn
+	return nil
+}
+
+// startPlainSession 在明文连接上按端口决定是否升级 TLS，再在有凭据时认证
+func (e *EmailSender) startPlainSession(client *smtp.Client) error {
+	// 显式 EHLO，让它也落在握手期限内（与自动发送的 EHLO localhost 相同）
+	if err := client.Hello("localhost"); err != nil {
+		return fmt.Errorf("SMTP hello: %w", err)
+	}
+
 	// Check if STARTTLS is needed
 	if e.Port == "587" {
-		if err = client.StartTLS(&tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: true,
-			ServerName:         e.SNI,
-		}); err != nil {
-			client.Close()
+		if err := client.StartTLS(e.tlsConfig()); err != nil {
 			return fmt.Errorf("SMTP STARTTLS: %w", err)
 		}
+	} else if e.Port == "25" && e.hasCredentials() && !isLocalSMTPHost(e.Host) {
+		// 25 端口连外部服务器又要认证：对方支持就先升级 TLS；不支持时 customAuth 会拒绝明文发送凭据
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			if err := client.StartTLS(e.tlsConfig()); err != nil {
+				return fmt.Errorf("SMTP STARTTLS: %w", err)
+			}
+		}
+	}
+
+	if !e.hasCredentials() {
+		return nil
 	}
 
 	var auth smtp.Auth
@@ -258,12 +357,10 @@ func (e *EmailSender) connectPlain() error {
 		auth = smtp.PlainAuth("", e.UserName, e.Password, e.Host)
 	}
 
-	if err = client.Auth(auth); err != nil {
-		client.Close()
+	if err := client.Auth(auth); err != nil {
 		return fmt.Errorf("SMTP auth: %w", err)
 	}
 
-	e.client = client
 	return nil
 }
 
@@ -276,6 +373,11 @@ func (e *EmailSender) Disconnect() error {
 		return nil
 	}
 
+	// QUIT 同样设上限，对端不响应时关闭连接也不会挂住
+	if e.conn != nil {
+		_ = e.conn.SetDeadline(time.Now().Add(smtpHandshakeTimeout))
+	}
+
 	err := e.client.Quit()
 	if err != nil {
 		// Force close connection if Quit fails
@@ -285,6 +387,7 @@ func (e *EmailSender) Disconnect() error {
 
 	e.connected = false
 	e.client = nil
+	e.conn = nil
 	return err
 }
 
@@ -332,6 +435,7 @@ func (e *EmailSender) Send(message Message, recipients []string) error {
 		e.client.Close()
 		e.connected = false
 		e.client = nil
+		e.conn = nil
 
 		// Try to reconnect
 		e.mutex.Unlock()

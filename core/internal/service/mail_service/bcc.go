@@ -69,9 +69,12 @@ func SyncBccToPostfix(ctx context.Context) error {
 		var content strings.Builder
 		for _, rule := range rules {
 			address := rule.Address
-			// check address is domain or email
-			domainRegex := regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$`)
-			if domainRegex.MatchString(address) {
+			// 库里可能已有坏数据：写映射文件前逐条复核，不合法的跳过（换行可注入额外的抄送映射）
+			if err := ValidateBccRule(address, rule.Goto); err != nil {
+				g.Log().Warningf(ctx, "Skip invalid bcc rule id=%d: %v", rule.Id, err)
+				continue
+			}
+			if isBccDomain(address) {
 				content.WriteString(fmt.Sprintf("@%s %s\n", address, rule.Goto))
 			} else {
 				content.WriteString(fmt.Sprintf("%s %s\n", address, rule.Goto))

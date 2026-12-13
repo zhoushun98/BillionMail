@@ -247,11 +247,14 @@ func IsValidTimezone(tz string) bool {
 }
 
 // ContainsDangerousChars Check if it contains dangerous characters
+//
+// 用于写进 .env 的配置值：.env 按行解析，bm.sh 还会以 root 身份 source 它。
+// 换行/回车能追加任意变量（以前这里明确放过了 \n \r \t），空白和引号会被 shell 解释，一律拒绝。
 func ContainsDangerousChars(value string) bool {
 	dangerousChars := []string{
 		";", "|", "&", "$", "<", ">", "`", "\\",
 		"(", ")", "{", "}", "[", "]", "!", "#",
-		"\x00",
+		"'", "\"", " ",
 	}
 
 	for _, char := range dangerousChars {
@@ -260,9 +263,9 @@ func ContainsDangerousChars(value string) bool {
 		}
 	}
 
-	// Check if it contains control characters (ASCII 0-31, except for common tab, newline, etc.)
+	// 任何控制字符（含 \t \n \r）和 DEL
 	for _, r := range value {
-		if r < 32 && r != '\t' && r != '\n' && r != '\r' {
+		if r < 0x20 || r == 0x7f {
 			return true
 		}
 	}

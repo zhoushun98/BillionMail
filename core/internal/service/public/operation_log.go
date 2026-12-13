@@ -7,7 +7,9 @@ import (
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/net/ghttp"
 	"github.com/gogf/gf/v2/os/gfile"
+	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -22,11 +24,70 @@ func writeSnapshotFile(logType string, userID int64, data interface{}) (string, 
 	ts := time.Now().Format("20060102_150405")
 	filename := fmt.Sprintf("%s_%d_%s_%s.json", logType, userID, ts, RandomStr(5))
 	path := filepath.Join(dir, filename)
-	content, _ := json.MarshalIndent(data, "", "  ")
-	if err := gfile.PutBytes(path, content); err != nil {
+	content, _ := json.MarshalIndent(redactSnapshot(data), "", "  ")
+	if err := os.WriteFile(path, content, 0600); err != nil {
 		return "", err
 	}
 	return path, nil
+}
+
+// sensitiveKeyParts：键名（小写、去掉 _ 和 -）包含这些片段的字段在快照里打码。
+// 调用方习惯直接传整个请求结构体（Data: req），里面有 Authorization 头、口令、私钥等。
+var sensitiveKeyParts = []string{
+	"password", "passwd", "secret", "token", "authorization", "cookie",
+	"privatekey", "keypem", "keydata", "apikey", "passencode", "safepath",
+}
+
+// sensitiveExactKeys：单独出现时就是私钥/口令的短键名
+var sensitiveExactKeys = map[string]bool{"key": true, "pass": true, "pwd": true, "dbpass": true, "redispass": true}
+
+func isSensitiveKey(k string) bool {
+	norm := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(k))
+	if sensitiveExactKeys[norm] {
+		return true
+	}
+	for _, p := range sensitiveKeyParts {
+		if strings.Contains(norm, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactSnapshot 把任意数据转成 JSON 树后对敏感键打码，返回可直接序列化的副本。
+func redactSnapshot(data interface{}) interface{} {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return "[unserializable]"
+	}
+	var tree interface{}
+	if err = json.Unmarshal(raw, &tree); err != nil {
+		return "[unserializable]"
+	}
+	return redactNode(tree)
+}
+
+func redactNode(n interface{}) interface{} {
+	switch v := n.(type) {
+	case map[string]interface{}:
+		for k, child := range v {
+			if isSensitiveKey(k) {
+				if child != nil && child != "" {
+					v[k] = "***"
+				}
+				continue
+			}
+			v[k] = redactNode(child)
+		}
+		return v
+	case []interface{}:
+		for i := range v {
+			v[i] = redactNode(v[i])
+		}
+		return v
+	default:
+		return v
+	}
 }
 
 type LogParams struct {

@@ -3,6 +3,7 @@ package mail_services
 import (
 	"billionmail-core/internal/consts"
 	docker "billionmail-core/internal/service/dockerapi"
+	"billionmail-core/internal/service/mail_service"
 	"billionmail-core/internal/service/public"
 	"context"
 	"strings"
@@ -17,6 +18,11 @@ func (c *ControllerV1) GetPostfixQueueInfo(ctx context.Context, req *v1.GetPostf
 	res = &v1.GetPostfixQueueInfoRes{}
 	if req.QueueID == "" {
 		res.SetError(gerror.New(public.LangCtx(ctx, "queue_id required")))
+		return res, nil
+	}
+	// 队列 ID 会作为 postcat -q 的参数，"-" 开头会被当成选项
+	if vErr := mail_service.ValidatePostfixQueueID(req.QueueID); vErr != nil {
+		res.SetError(gerror.New(public.LangCtx(ctx, "Invalid queue ID: {}", vErr.Error())))
 		return res, nil
 	}
 	dk, dockerErr := docker.NewDockerAPI()

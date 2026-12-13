@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -43,25 +44,43 @@ func NewCertificate() *Certificate {
 	}
 }
 
-func (c *Certificate) dockerApiClient() *docker.DockerAPI {
-	if c.dk == nil {
-		c.mutex.Lock()
-		defer c.mutex.Unlock()
+// 证书文件 0644；私钥只允许 root 读写（postfix、dovecot 都以 root 身份加载私钥）
+const (
+	certFileMode       os.FileMode = 0644
+	privateKeyFileMode os.FileMode = 0600
+	configFileMode     os.FileMode = 0644
+)
 
-		if c.dk != nil {
-			return c.dk
-		}
-
-		var err error
-
-		c.dk, err = docker.NewDockerAPI()
-
-		if err != nil {
-			panic(fmt.Sprintf("failed to create docker API: %v", err))
-		}
+// writeFileWithMode 按指定权限写文件。os.WriteFile 只在新建文件时应用权限（还受 umask 影响），
+// 以前用 0755 写下的私钥要先 Chmod 收紧再写入，新内容任何时刻都不会以宽松权限落盘；
+// 写完再 Chmod 一次，保证最终权限与 umask 无关。
+func writeFileWithMode(path string, data []byte, mode os.FileMode) error {
+	if err := os.Chmod(path, mode); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 
-	return c.dk
+	if err := os.WriteFile(path, data, mode); err != nil {
+		return err
+	}
+
+	return os.Chmod(path, mode)
+}
+
+// dockerApiClient 懒加载 Docker 客户端。创建失败时返回错误：以前直接 panic，
+// 会把正在处理的请求或定时任务（自动续签证书）连同 core 进程一起带崩
+func (c *Certificate) dockerApiClient() (*docker.DockerAPI, error) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	if c.dk == nil {
+		dk, err := docker.NewDockerAPI()
+		if err != nil {
+			return nil, fmt.Errorf("failed to create docker API: %v", err)
+		}
+		c.dk = dk
+	}
+
+	return c.dk, nil
 }
 
 // Close closes the certificate management service
@@ -177,7 +196,7 @@ func (c *Certificate) SetPostfixMasterSSL() error {
 	}
 
 	// Update Postfix Master configuration
-	if err := os.WriteFile(c.PostfixMasterConf, []byte(content), 0755); err != nil {
+	if err := os.WriteFile(c.PostfixMasterConf, []byte(content), configFileMode); err != nil {
 		return fmt.Errorf("failed to write postfix master config: %v", err)
 	}
 
@@ -236,11 +255,11 @@ func (c *Certificate) updatePostfixConfig(csrPem, keyPem string) error {
 	certPath := public.AbsPath(filepath.Join(consts.SSL_PATH, "postfix.crt"))
 	keyPath := public.AbsPath(filepath.Join(consts.SSL_PATH, "postfix.key"))
 
-	if err := os.WriteFile(certPath, []byte(csrPem), 0755); err != nil {
+	if err := writeFileWithMode(certPath, []byte(csrPem), certFileMode); err != nil {
 		return fmt.Errorf("failed to write certificate file: %v", err)
 	}
 
-	if err := os.WriteFile(keyPath, []byte(keyPem), 0755); err != nil {
+	if err := writeFileWithMode(keyPath, []byte(keyPem), privateKeyFileMode); err != nil {
 		return fmt.Errorf("failed to write key file: %v", err)
 	}
 
@@ -249,7 +268,7 @@ func (c *Certificate) updatePostfixConfig(csrPem, keyPem string) error {
 	config = c.updateConfigLine(config, "smtpd_tls_key_file", keyPath)
 	config = c.updateConfigLine(config, "smtpd_tls_cert_file", certPath)
 
-	if err := os.WriteFile(mainCf, []byte(config), 0755); err != nil {
+	if err := os.WriteFile(mainCf, []byte(config), configFileMode); err != nil {
 		return fmt.Errorf("failed to write postfix config: %v", err)
 	}
 
@@ -283,6 +302,11 @@ func (c *Certificate) SetPostfixVMailCert(domain, csrPem, keyPem string) error {
 
 // updatePostfixVMailConfig updates Postfix virtual mail configuration
 func (c *Certificate) updatePostfixVMailConfig(domain, csrPem, keyPem string) error {
+	// 域名会拼进证书路径和 SNI 映射，先确认是合法主机名（防路径穿越和配置注入）
+	if !IsValidHostname(domain) {
+		return fmt.Errorf("invalid domain %q", domain)
+	}
+
 	// Ensure domain directory exists
 	domainDir := filepath.Join(consts.SSL_PATH, domain)
 	if err := os.MkdirAll(domainDir, 0755); err != nil {
@@ -293,16 +317,21 @@ func (c *Certificate) updatePostfixVMailConfig(domain, csrPem, keyPem string) er
 	vmailKey := filepath.Join(domainDir, "privkey.pem")
 
 	// Write certificate and key to files
-	if err := os.WriteFile(vmailCert, []byte(csrPem), 0755); err != nil {
+	if err := writeFileWithMode(vmailCert, []byte(csrPem), certFileMode); err != nil {
 		return fmt.Errorf("failed to write certificate file: %v", err)
 	}
 
-	if err := os.WriteFile(vmailKey, []byte(keyPem), 0755); err != nil {
+	if err := writeFileWithMode(vmailKey, []byte(keyPem), privateKeyFileMode); err != nil {
 		return fmt.Errorf("failed to write key file: %v", err)
 	}
 
+	host := public.FormatMX(domain)
+	if !IsValidHostname(host) {
+		return fmt.Errorf("invalid mail hostname %q", host)
+	}
+
 	// Create SNI mapping table
-	if err := c.updatePostfixSNIMap(public.FormatMX(domain), vmailCert, vmailKey); err != nil {
+	if err := c.updatePostfixSNIMap(host, vmailCert, vmailKey); err != nil {
 		return fmt.Errorf("failed to update SNI map: %v", err)
 	}
 
@@ -318,31 +347,39 @@ func (c *Certificate) updatePostfixSNIMap(domain, certPath, keyPath string) erro
 	}
 
 	// Update SNI mapping table
-	lines := strings.Split(string(content), "\n")
-	addNewLine := true
+	newContent := upsertSNIMapLine(string(content), domain, keyPath, certPath)
 
-	for i, line := range lines {
-		if strings.HasPrefix(line, domain) {
-			lines[i] = fmt.Sprintf("%s %s %s", domain, keyPath, certPath)
-			addNewLine = false
-			break
-		}
-	}
-
-	if addNewLine {
-		lines = append(lines, fmt.Sprintf("%s %s %s", domain, keyPath, certPath))
-	}
-
-	if err := os.WriteFile(c.PostfixSNIPath, []byte(strings.Join(lines, "\n")), 0755); err != nil {
+	if err := os.WriteFile(c.PostfixSNIPath, []byte(newContent), configFileMode); err != nil {
 		return fmt.Errorf("failed to write postfix config: %v", err)
 	}
 
+	dk, err := c.dockerApiClient()
+	if err != nil {
+		return err
+	}
+
 	// Rehash configuration
-	if _, err := c.dockerApiClient().ExecCommandByName(context.Background(), consts.SERVICES.Postfix, []string{"postmap", "/etc/postfix/conf/vmail_ssl.map"}, "root"); err != nil {
+	if _, err := dk.ExecCommandByName(context.Background(), consts.SERVICES.Postfix, []string{"postmap", "/etc/postfix/conf/vmail_ssl.map"}, "root"); err != nil {
 		return fmt.Errorf("failed to hash postfix config: %v", err)
 	}
 
 	return nil
+}
+
+// upsertSNIMapLine 更新或追加 SNI 映射里某个主机名的那一行。按第一列精确匹配主机名（不区分大小写，
+// 与 postmap 默认把键折叠成小写一致）：以前用 HasPrefix，给 mail.a.com 设证书会改掉 mail.a.com.cn 那一行
+func upsertSNIMapLine(content, host, keyPath, certPath string) string {
+	entry := fmt.Sprintf("%s %s %s", host, keyPath, certPath)
+	lines := strings.Split(content, "\n")
+
+	for i, line := range lines {
+		if fields := strings.Fields(line); len(fields) > 0 && strings.EqualFold(fields[0], host) {
+			lines[i] = entry
+			return strings.Join(lines, "\n")
+		}
+	}
+
+	return strings.Join(append(lines, entry), "\n")
 }
 
 // updateDovecotConfig updates Dovecot configuration with new certificate
@@ -357,11 +394,11 @@ func (c *Certificate) updateDovecotConfig(csrPem, keyPem string) error {
 	certPath := public.AbsPath(filepath.Join(consts.SSL_PATH, "dovecot.crt"))
 	keyPath := public.AbsPath(filepath.Join(consts.SSL_PATH, "dovecot.key"))
 
-	if err := os.WriteFile(certPath, []byte(csrPem), 0755); err != nil {
+	if err := writeFileWithMode(certPath, []byte(csrPem), certFileMode); err != nil {
 		return fmt.Errorf("failed to write certificate file: %v", err)
 	}
 
-	if err := os.WriteFile(keyPath, []byte(keyPem), 0755); err != nil {
+	if err := writeFileWithMode(keyPath, []byte(keyPem), privateKeyFileMode); err != nil {
 		return fmt.Errorf("failed to write key file: %v", err)
 	}
 
@@ -370,7 +407,7 @@ func (c *Certificate) updateDovecotConfig(csrPem, keyPem string) error {
 	config = c.updateConfigLine(config, "ssl_cert", "<"+certPath)
 	config = c.updateConfigLine(config, "ssl_key", "<"+keyPath)
 
-	if err := os.WriteFile(dovecotConf, []byte(config), 0755); err != nil {
+	if err := os.WriteFile(dovecotConf, []byte(config), configFileMode); err != nil {
 		return fmt.Errorf("failed to write dovecot config: %v", err)
 	}
 
@@ -379,6 +416,11 @@ func (c *Certificate) updateDovecotConfig(csrPem, keyPem string) error {
 
 // updateDovecotSNIConfig updates Dovecot SNI configuration
 func (c *Certificate) updateDovecotSNIConfig(domain, certPem, keyPem string) error {
+	// 域名会拼进证书路径和 dovecot 配置，先确认是合法主机名（防路径穿越和配置注入）
+	if !IsValidHostname(domain) {
+		return fmt.Errorf("invalid domain %q", domain)
+	}
+
 	// Ensure domain directory exists
 	domainDir := filepath.Join(consts.SSL_PATH, domain)
 	if err := os.MkdirAll(domainDir, 0755); err != nil {
@@ -389,11 +431,11 @@ func (c *Certificate) updateDovecotSNIConfig(domain, certPem, keyPem string) err
 	sniKey := filepath.Join(domainDir, "privkey.pem")
 
 	// Write certificate and key to files
-	if err := os.WriteFile(sniCert, []byte(certPem), 0755); err != nil {
+	if err := writeFileWithMode(sniCert, []byte(certPem), certFileMode); err != nil {
 		return fmt.Errorf("failed to write certificate file: %v", err)
 	}
 
-	if err := os.WriteFile(sniKey, []byte(keyPem), 0755); err != nil {
+	if err := writeFileWithMode(sniKey, []byte(keyPem), privateKeyFileMode); err != nil {
 		return fmt.Errorf("failed to write key file: %v", err)
 	}
 
@@ -403,28 +445,40 @@ func (c *Certificate) updateDovecotSNIConfig(domain, certPem, keyPem string) err
 		return fmt.Errorf("failed to read dovecot config: %v", err)
 	}
 
-	domain = public.FormatMX(domain)
-
-	replaceStr := "\n#DOMAIN_SSL_BEGIN_" + domain +
-		"\nlocal_name " + domain +
-		" {\n    ssl_cert = < " + sniCert +
-		"\n    ssl_key = < " + sniKey +
-		"\n}\n#DOMAIN_SSL_END_" + domain + "\n"
-
-	if strings.Contains(content, "#DOMAIN_SSL_BEGIN_"+domain) {
-		// update
-		content, err = gregex.ReplaceString(fmt.Sprintf(`#DOMAIN_SSL_BEGIN_%s[\s\S]+#DOMAIN_SSL_END_%s`, domain, domain), replaceStr, content)
-	} else {
-		// append
-		content += replaceStr
+	host := public.FormatMX(domain)
+	if !IsValidHostname(host) {
+		return fmt.Errorf("invalid mail hostname %q", host)
 	}
 
+	content = replaceDovecotSNIBlock(content, host, sniCert, sniKey)
+
 	// Update SNI configuration
-	if err := os.WriteFile(c.DovecotSslConf, []byte(content), 0755); err != nil {
+	if err := os.WriteFile(c.DovecotSslConf, []byte(content), configFileMode); err != nil {
 		return fmt.Errorf("failed to write dovecot config: %v", err)
 	}
 
 	return nil
+}
+
+// replaceDovecotSNIBlock 更新或追加某个主机名的 dovecot local_name 配置块。
+// 起止标记按整行匹配、主机名经 QuoteMeta 转义、非贪婪匹配到对应的结束标记：以前域名未转义且
+// [\s\S]+ 贪婪匹配，给 mail.a.com 设证书会把 mail.a.com.cn 等其他域名的配置块一起改坏。
+func replaceDovecotSNIBlock(content, host, certPath, keyPath string) string {
+	block := "#DOMAIN_SSL_BEGIN_" + host +
+		"\nlocal_name " + host +
+		" {\n    ssl_cert = < " + certPath +
+		"\n    ssl_key = < " + keyPath +
+		"\n}\n#DOMAIN_SSL_END_" + host
+
+	quoted := regexp.QuoteMeta(host)
+	re := regexp.MustCompile(`(?m)^#DOMAIN_SSL_BEGIN_` + quoted + `[ \t]*\r?$[\s\S]*?^#DOMAIN_SSL_END_` + quoted + `[ \t]*\r?$`)
+
+	if re.MatchString(content) {
+		// 按字面替换，路径里的 $ 不会被当成分组引用
+		return re.ReplaceAllLiteralString(content, block)
+	}
+
+	return content + "\n" + block + "\n"
 }
 
 // updateConfigLine updates a configuration line in config file
@@ -442,8 +496,13 @@ func (c *Certificate) updateConfigLine(config, key, value string) string {
 
 // restartPostfix restarts Postfix service
 func (c *Certificate) restartPostfix() error {
+	dk, err := c.dockerApiClient()
+	if err != nil {
+		return err
+	}
+
 	// Restart Postfix container
-	if err := c.dockerApiClient().RestartContainerByName(context.Background(), consts.SERVICES.Postfix); err != nil {
+	if err := dk.RestartContainerByName(context.Background(), consts.SERVICES.Postfix); err != nil {
 		return fmt.Errorf("failed to restart postfix container: %v", err)
 	}
 
@@ -452,8 +511,13 @@ func (c *Certificate) restartPostfix() error {
 
 // restartDovecot restarts Dovecot service
 func (c *Certificate) restartDovecot() error {
+	dk, err := c.dockerApiClient()
+	if err != nil {
+		return err
+	}
+
 	// Restart Dovecot container
-	if err := c.dockerApiClient().RestartContainerByName(context.Background(), consts.SERVICES.Dovecot); err != nil {
+	if err := dk.RestartContainerByName(context.Background(), consts.SERVICES.Dovecot); err != nil {
 		return fmt.Errorf("failed to restart dovecot container: %v", err)
 	}
 
@@ -475,7 +539,7 @@ func (c *Certificate) GetSSLInfo(domain string) (certInfo v1.CertInfo, err error
 
 	certInfo, err = c.getSSLInfoFromDatabase(domain)
 	if err == nil && certInfo.Endtime > 0 {
-		return  certInfo, err
+		return certInfo, err
 	}
 
 	// Fallback to file system (legacy certificates)
