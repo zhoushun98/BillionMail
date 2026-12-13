@@ -166,7 +166,11 @@ func (p *CodePool) GetCode() (id string, b64s string, err error) {
 	maxRetries := 3
 	for retry := 0; retry < maxRetries; retry++ {
 		// If pool is empty, try refresh first, then generate directly (to avoid failure)
-		if retry > 0 || len(p.pool) == 0 {
+		// 池子长度要在锁内读：后台 RefreshPool 会并发写这个 map
+		p.mutex.Lock()
+		poolEmpty := len(p.pool) == 0
+		p.mutex.Unlock()
+		if retry > 0 || poolEmpty {
 			// Generate a new captcha directly (not relying on pool)
 			id, b64s, _, err = p.captcha.Generate()
 			if err == nil {

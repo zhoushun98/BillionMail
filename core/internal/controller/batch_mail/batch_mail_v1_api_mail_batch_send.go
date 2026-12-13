@@ -1,7 +1,6 @@
 package batch_mail
 
 import (
-	"billionmail-core/internal/service/contact"
 	"billionmail-core/internal/service/mail_service"
 	"billionmail-core/internal/service/public"
 	"context"
@@ -34,6 +33,10 @@ func (c *ControllerV1) ApiMailBatchSend(ctx context.Context, req *v1.ApiMailBatc
 		return res, nil
 	}
 
+	if rejectExpiredApiKey(ctx, apiTemplate, &res.StandardRes) {
+		return res, nil
+	}
+
 	// 3. check email template
 	_, err = getEmailTemplateById(ctx, apiTemplate.TemplateId)
 	if err != nil {
@@ -60,6 +63,11 @@ func (c *ControllerV1) ApiMailBatchSend(ctx context.Context, req *v1.ApiMailBatc
 		//}
 		//req.Recipients = recipientaa
 	}
+	if len(req.Recipients) > maxApiBatchRecipients {
+		res.Code = 1003
+		res.SetError(gerror.New(public.LangCtx(ctx, "Too many recipients, at most {} per request", maxApiBatchRecipients)))
+		return res, nil
+	}
 
 	validRecipients := make([]string, 0, len(req.Recipients))
 	for _, recipient := range req.Recipients {
@@ -75,39 +83,33 @@ func (c *ControllerV1) ApiMailBatchSend(ctx context.Context, req *v1.ApiMailBatc
 		return res, nil
 	}
 
-	// 5. process addresser
-	addresser := req.Addresser
-	if addresser == "" {
-		addresser = apiTemplate.Addresser
+	// 5. process addresser：只能为空或等于模板绑定的发件人，且先于写联系人校验
+	addresser, ok := resolveApiAddresser(apiTemplate.Addresser, req.Addresser)
+	if !ok {
+		res.Code = 1006
+		res.SetError(gerror.New(public.LangCtx(ctx, "The addresser must be empty or the addresser bound to this API")))
+		return res, nil
 	}
+
+	// Message-ID 只取决于发件人，整批共用一个 sender，不再每个收件人查一次邮箱密码
+	sender, err := mail_service.NewEmailSenderWithLocal(addresser)
+	if err != nil {
+		res.Code = 1005
+		res.SetError(gerror.New(public.LangCtx(ctx, "Failed to create email sender: {}", err.Error())))
+		return res, nil
+	}
+	defer sender.Close()
 
 	batchData := make([]g.Map, 0, len(validRecipients))
 	now := int(time.Now().Unix())
 	for _, recipient := range validRecipients {
-
-		if apiTemplate.GroupId > 0 {
-			// Add to the specified existing group
-			_, err = contact.AddContactToGroup(ctx, recipient, apiTemplate.GroupId)
-			if err != nil {
-				g.Log().Warningf(ctx, "Failed to add contact %s to group %d: %v", recipient, apiTemplate.GroupId, err)
-				continue
-			}
-		} else {
-			// Use the old logic to create an API-specific group
-			_, err = ensureContactAndGroup(ctx, recipient, apiTemplate.Id)
-			if err != nil {
-				g.Log().Warningf(ctx, "Failed to ensure contact and group for %s with API ID %d: %v", recipient, apiTemplate.Id, err)
-				continue
-			}
-		}
-		// 生成messageId
-		sender, err := mail_service.NewEmailSenderWithLocal(addresser)
-		if err != nil {
+		// 已在 API 分组退订的收件人不入队
+		if err = ensureApiRecipient(ctx, apiTemplate, recipient); err != nil {
+			g.Log().Warningf(ctx, "Skip API recipient %s (API ID %d, group %d): %v", recipient, apiTemplate.Id, apiTemplate.GroupId, err)
 			continue
 		}
-		messageId := sender.GenerateMessageID()
-		sender.Close()
-		messageId = strings.Trim(messageId, "<>")
+		// 生成messageId
+		messageId := strings.Trim(sender.GenerateMessageID(), "<>")
 		batchData = append(batchData, g.Map{
 			"api_id":        apiTemplate.Id,
 			"recipient":     recipient,

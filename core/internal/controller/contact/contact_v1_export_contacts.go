@@ -16,6 +16,7 @@ import (
 	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/os/gtime"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -104,6 +105,7 @@ func (c *ControllerV1) ExportContacts(ctx context.Context, req *v1.ExportContact
 
 	} else { // Separate export - ZIP file
 		var files []ExportFile
+		usedNames := make(map[string]bool)
 
 		// Create file for each group
 		for _, groupId := range req.GroupIds {
@@ -150,7 +152,7 @@ func (c *ControllerV1) ExportContacts(ctx context.Context, req *v1.ExportContact
 				continue
 			}
 
-			fileName := fmt.Sprintf("%s.%s", group.Name, req.Format)
+			fileName := zipEntryName(group.Name, groupId, req.Format, usedNames)
 			files = append(files, ExportFile{
 				Name:     fileName,
 				Content:  content,
@@ -196,6 +198,42 @@ func (c *ControllerV1) ExportContacts(ctx context.Context, req *v1.ExportContact
 
 	res.SetSuccess(public.LangCtx(ctx, "Contacts exported successfully"))
 	return res, nil
+}
+
+// zipEntryName 生成 ZIP 内的文件名。原先直接用分组名，名字里带 ../ 或 / 时解压会写到目录外（Zip Slip）：
+// 这里把路径分隔符和控制字符换成 _，再取 filepath.Base；名字为空或只剩 . / .. 时改用分组 id，
+// 压平后与已有文件重名时带上分组 id。
+func zipEntryName(groupName string, groupId int, ext string, used map[string]bool) string {
+	name := strings.Map(func(r rune) rune {
+		if r == '/' || r == '\\' || r < 0x20 || r == 0x7f {
+			return '_'
+		}
+		return r
+	}, groupName)
+	name = strings.TrimSpace(filepath.Base(name))
+	if name == "" || name == "." || name == ".." {
+		name = fmt.Sprintf("group_%d", groupId)
+	}
+
+	fileName := fmt.Sprintf("%s.%s", name, ext)
+	if used[fileName] {
+		fileName = fmt.Sprintf("%s_%d.%s", name, groupId, ext)
+	}
+	used[fileName] = true
+	return fileName
+}
+
+// csvSafeCell 防 CSV 公式注入：以 = + - @ 制表符、回车开头的单元格前加单引号，
+// 否则用 Excel/WPS 打开导出文件时会被当成公式执行（联系人邮箱、属性可由外部提交）
+func csvSafeCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
 }
 
 // ExportFile Export file information
@@ -268,10 +306,10 @@ func exportContactsToCSV(contacts []*entity.Contact) (string, error) {
 		}
 
 		row := []string{
-			c.Email,
-			string(attribsJSON),
-			fmt.Sprintf("%d", c.Active),
-			createdAt,
+			csvSafeCell(c.Email),
+			csvSafeCell(string(attribsJSON)),
+			csvSafeCell(fmt.Sprintf("%d", c.Active)),
+			csvSafeCell(createdAt),
 		}
 		if err := writer.Write(row); err != nil {
 			return "", err

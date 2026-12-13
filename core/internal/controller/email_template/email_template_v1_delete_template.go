@@ -11,12 +11,29 @@ import (
 	"billionmail-core/api/email_template/v1"
 )
 
+// 查询、删除模板的函数，抽成变量便于单测替换（单测环境没有数据库）
+var (
+	getTemplate    = email_template.GetTemplate
+	deleteTemplate = email_template.DeleteTemplate
+)
+
 func (c *ControllerV1) DeleteTemplate(ctx context.Context, req *v1.DeleteTemplateReq) (res *v1.DeleteTemplateRes, err error) {
 	res = &v1.DeleteTemplateRes{}
 
-	template, _ := email_template.GetTemplate(ctx, req.Id)
+	template, err := getTemplate(ctx, req.Id)
+	if err != nil {
+		res.Code = 500
+		res.SetError(gerror.New(public.LangCtx(ctx, "Failed to get template")))
+		return res, nil
+	}
+	// 模板不存在时 GetTemplate 返回 (nil, nil)，原先直接取 template.TempName 导致 panic
+	if template == nil {
+		res.Code = 400
+		res.SetError(gerror.New(public.LangCtx(ctx, "Template not found")))
+		return res, nil
+	}
 
-	err = email_template.DeleteTemplate(ctx, req.Id)
+	err = deleteTemplate(ctx, req.Id)
 	if err != nil {
 		res.Code = 500
 		res.SetError(gerror.New(public.LangCtx(ctx, "Failed to delete template")))

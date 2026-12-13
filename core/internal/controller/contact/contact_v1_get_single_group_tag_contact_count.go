@@ -14,8 +14,17 @@ import (
 	"github.com/gogf/gf/v2/errors/gerror"
 )
 
+// maxTagIdsPerQuery 单次统计最多带的标签数：AND 逻辑每个标签多一次 JOIN，不设上限时一次请求就能拖垮数据库
+const maxTagIdsPerQuery = 20
+
 func (c *ControllerV1) GetSingleGroupTagContactCount(ctx context.Context, req *v1.GetSingleGroupTagContactCountReq) (res *v1.GetSingleGroupTagContactCountRes, err error) {
 	res = &v1.GetSingleGroupTagContactCountRes{}
+
+	if len(req.TagIds) > maxTagIdsPerQuery {
+		res.Code = 400
+		res.SetError(gerror.New(public.LangCtx(ctx, "Too many tags, at most {} allowed", maxTagIdsPerQuery)))
+		return res, nil
+	}
 
 	if len(req.TagIds) == 0 {
 		GroupIds := []int{req.GroupId}

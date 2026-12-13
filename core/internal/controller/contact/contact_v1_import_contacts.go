@@ -7,10 +7,10 @@ import (
 	"billionmail-core/internal/model/entity"
 	"billionmail-core/internal/service/contact"
 	"billionmail-core/internal/service/public"
-	"bytes"
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -25,6 +25,12 @@ const (
 	ImportTypePaste  = 2
 	DefaultBatchSize = 1000
 )
+
+// maxImportContacts 单次导入的行数上限（不含表头和空行，无效行也计入）：每行都要校验、写库，还要乘以分组数，
+// 不设上限时一次请求就能长时间占满 CPU 和数据库。是变量只为单测能调小。
+var maxImportContacts = 200000
+
+var errTooManyImportContacts = errors.New("too many contacts in one import")
 
 // isCSVFormat Check if the content is in CSV format
 func isCSVFormat(firstLine string) bool {
@@ -97,7 +103,7 @@ func parseJSONAttributes(ctx context.Context, attribsStr string) (map[string]str
 // parseCSVContent Parse CSV content
 func parseCSVContent(ctx context.Context, content string) ([]*entity.Contact, error) {
 	var contacts []*entity.Contact
-	reader := csv.NewReader(bytes.NewReader([]byte(content)))
+	reader := csv.NewReader(strings.NewReader(content))
 	reader.FieldsPerRecord = -1
 	reader.LazyQuotes = true
 	reader.TrimLeadingSpace = true
@@ -116,11 +122,13 @@ func parseCSVContent(ctx context.Context, content string) ([]*entity.Contact, er
 	}
 
 	// Check the required columns
-	if _, ok := columnIndexes["email"]; !ok {
+	emailIdx, ok := columnIndexes["email"]
+	if !ok {
 		return nil, fmt.Errorf("required column 'email' not found")
 	}
 
 	// Process data rows
+	rows := 0
 	for {
 		record, err := reader.Read()
 		if err == io.EOF {
@@ -131,7 +139,16 @@ func parseCSVContent(ctx context.Context, content string) ([]*entity.Contact, er
 			continue
 		}
 
-		email := strings.TrimSpace(record[columnIndexes["email"]])
+		rows++
+		if rows > maxImportContacts {
+			return nil, errTooManyImportContacts
+		}
+
+		// FieldsPerRecord=-1 允许各行列数不同，列数不足的行直接跳过，原先 record[emailIdx] 越界 panic
+		if emailIdx >= len(record) {
+			continue
+		}
+		email := strings.TrimSpace(record[emailIdx])
 		if email == "" {
 			continue
 		}
@@ -178,33 +195,41 @@ func parseCSVContent(ctx context.Context, content string) ([]*entity.Contact, er
 }
 
 // parseEmailContent parse email content with attributes
-func parseEmailContent(ctx context.Context, content string, importType int) []*entity.Contact {
+// 行数超过 maxImportContacts 时返回 errTooManyImportContacts；其他解析失败沿用原逻辑返回空列表
+func parseEmailContent(ctx context.Context, content string, importType int) ([]*entity.Contact, error) {
 	content = strings.TrimSpace(content)
 	if content == "" {
-		return nil
-	}
-
-	lines := strings.Split(content, "\n")
-	if len(lines) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	// If it is a CSV format and the import type is file upload
-	if isCSVFormat(lines[0]) && importType == ImportTypeFile {
+	firstLine, _, _ := strings.Cut(content, "\n")
+	if isCSVFormat(firstLine) && importType == ImportTypeFile {
 		contacts, err := parseCSVContent(ctx, content)
+		if errors.Is(err, errTooManyImportContacts) {
+			return nil, err
+		}
 		if err != nil {
 			g.Log().Error(ctx, "Failed to parse CSV content: %v", err)
-			return nil
+			return nil, nil
 		}
-		return contacts
+		return contacts, nil
 	}
 
-	// Process normal text format
+	// Process normal text format：逐行切分，不再 strings.Split 出整份行切片
 	var contacts []*entity.Contact
-	for _, line := range lines {
+	rows := 0
+	for rest := content; rest != ""; {
+		var line string
+		line, rest, _ = strings.Cut(rest, "\n")
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
+		}
+
+		rows++
+		if rows > maxImportContacts {
+			return nil, errTooManyImportContacts
 		}
 
 		parts := strings.SplitN(line, ",", 2)
@@ -232,7 +257,12 @@ func parseEmailContent(ctx context.Context, content string, importType int) []*e
 		contacts = append(contacts, contactInfo)
 	}
 
-	return contacts
+	return contacts, nil
+}
+
+// tooManyImportContactsMsg 超过导入行数上限时返回给前端的提示
+func tooManyImportContactsMsg(ctx context.Context) error {
+	return gerror.New(public.LangCtx(ctx, "Too many contacts, at most {} rows per import", maxImportContacts))
 }
 
 func (c *ControllerV1) ImportContacts(ctx context.Context, req *v1.ImportContactsReq) (res *v1.ImportContactsRes, err error) {
@@ -246,6 +276,7 @@ func (c *ControllerV1) ImportContacts(ctx context.Context, req *v1.ImportContact
 	}
 
 	var contactList []*entity.Contact
+	var parseErr error
 
 	// Process content based on import type
 	switch req.ImportType {
@@ -257,7 +288,7 @@ func (c *ControllerV1) ImportContacts(ctx context.Context, req *v1.ImportContact
 		}
 
 		g.Log().Debug(ctx, "Processing file import")
-		contactList = parseEmailContent(ctx, req.FileData, req.ImportType)
+		contactList, parseErr = parseEmailContent(ctx, req.FileData, req.ImportType)
 
 	case ImportTypePaste:
 		if req.Contacts == "" {
@@ -266,11 +297,17 @@ func (c *ControllerV1) ImportContacts(ctx context.Context, req *v1.ImportContact
 			return res, nil
 		}
 		g.Log().Debug(ctx, "Processing paste import")
-		contactList = parseEmailContent(ctx, req.Contacts, req.ImportType)
+		contactList, parseErr = parseEmailContent(ctx, req.Contacts, req.ImportType)
 
 	default:
 		res.Code = 400
 		res.SetError(gerror.New(public.LangCtx(ctx, "Invalid import type")))
+		return res, nil
+	}
+
+	if parseErr != nil {
+		res.Code = 400
+		res.SetError(tooManyImportContactsMsg(ctx))
 		return res, nil
 	}
 

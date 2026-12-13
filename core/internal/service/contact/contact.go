@@ -314,7 +314,30 @@ func GetContactsTrend(ctx context.Context, startTime, endTime time.Time, groupId
 	return trends, nil
 }
 
+// UniqueIds 去掉重复的 id 并保持首次出现的顺序。
+// 分组 id 重复时，“先删后插”会撞 (group_id, email) 唯一约束。
+func UniqueIds(ids []int) []int {
+	seen := make(map[int]struct{}, len(ids))
+	out := make([]int, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// UpdateContactsGroups 把 emails 中 active=status 的联系人的分组关系改成 newGroupIds。
+// 所有语句都带 ctx：在 g.DB().Transaction 回调里调用时自动加入事务（原先用的 g.DB().Model 不在事务里，
+// 中途失败时删除已经生效、插入没做，联系人整个丢失）。已在目标分组的记录原地保留（联系人 id 不变，
+// 标签关联不丢），只删掉移出的分组、补上新加入的分组。返回这些邮箱在目标分组里 active=status 的记录数。
 func UpdateContactsGroups(ctx context.Context, emails []string, status int, newGroupIds []int) (int, error) {
+	newGroupIds = UniqueIds(newGroupIds)
+	if len(emails) == 0 {
+		return 0, nil
+	}
 
 	var existingContacts []struct {
 		Email   string            `json:"email"`
@@ -322,7 +345,7 @@ func UpdateContactsGroups(ctx context.Context, emails []string, status int, newG
 		Status  int               `json:"status"`
 	}
 
-	err := g.DB().Model("bm_contacts").
+	err := g.DB().Model("bm_contacts").Ctx(ctx).
 		Where("email IN(?)", emails).
 		Fields("email, attribs, status").
 		Group("email, attribs, status").
@@ -345,16 +368,23 @@ func UpdateContactsGroups(ctx context.Context, emails []string, status int, newG
 		}
 	}
 
-	// 1. delete old group relations
-	_, err = g.DB().Model("bm_contacts").
+	// 1. delete old group relations（只删移出的分组；分组被删后 group_id 为 NULL 的记录也一并清掉）
+	remove := g.DB().Model("bm_contacts").Ctx(ctx).
 		Where("email IN(?)", emails).
-		Where("active", status).
-		Delete()
-	if err != nil {
+		Where("active", status)
+	if len(newGroupIds) > 0 {
+		remove = remove.Where("(group_id IS NULL OR group_id NOT IN(?))", newGroupIds)
+	}
+	if _, err = remove.Delete(); err != nil {
 		return 0, err
 	}
 
-	// 2. create new group relations
+	if len(newGroupIds) == 0 {
+		return 0, nil
+	}
+
+	// 2. create new group relations：已存在的 (group_id, email) 跳过，
+	// 包括目标分组里已退订的记录——不能借改分组把退订改回订阅
 	now := time.Now().Unix()
 	var data []g.Map
 	for _, email := range emails {
@@ -380,19 +410,15 @@ func UpdateContactsGroups(ctx context.Context, emails []string, status int, newG
 		}
 	}
 
-	if len(data) == 0 {
-		return 0, nil
-	}
-
-	result, err := g.DB().Model("bm_contacts").
-		Data(data).
-		Insert()
-	if err != nil {
+	if _, err = g.DB().Model("bm_contacts").Ctx(ctx).Data(data).InsertIgnore(); err != nil {
 		return 0, err
 	}
 
-	affected, err := result.RowsAffected()
-	return int(affected), err
+	return g.DB().Model("bm_contacts").Ctx(ctx).
+		Where("email IN(?)", emails).
+		Where("active", status).
+		WhereIn("group_id", newGroupIds).
+		Count()
 }
 
 // GetGroupContactCount calculates the total number of active contacts in multiple groups
