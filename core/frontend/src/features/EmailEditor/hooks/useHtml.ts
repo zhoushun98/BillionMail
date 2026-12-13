@@ -6,6 +6,9 @@ import { useStyle } from './useStyle'
 import { copyrightVNode } from '../config/config'
 
 export const useHtml = () => {
+	// 节点建在不渲染的独立文档里：区块内容来自保存的模板数据，在当前文档里赋 innerHTML 时
+	// <img onerror> 会立即执行（即使节点没插入页面）；这里只需要序列化成 outerHTML
+	const inertDoc = document.implementation.createHTMLDocument('')
 	const store = useEmailEditorStore()
 	const {
 		columnsSource,
@@ -28,7 +31,7 @@ export const useHtml = () => {
 
 	const columnsSourceToTable = () => {
 		const columnTrMap = columnToTr()
-		const table = document.createElement('table')
+		const table = inertDoc.createElement('table')
 		table.style.backgroundColor = pageConfig.value.style.backgroundColor || '#fff'
 		table.style.fontFamily = pageConfig.value.style.fontFamily || 'PingFang SC, Microsoft YaHei'
 		table.style.width = '100%'
@@ -46,18 +49,18 @@ export const useHtml = () => {
 		const tdMap = cellToTd()
 		const trMap: Record<string, { dom: HTMLElement }> = {}
 		Object.entries(columnsMap.value).forEach(([columnsKey, columns]) => {
-			const tr = document.createElement('tr')
-			const td = document.createElement('td')
-			const div = document.createElement('div')
+			const tr = inertDoc.createElement('tr')
+			const td = inertDoc.createElement('td')
+			const div = inertDoc.createElement('div')
 			const columnsConfig = columnsConfigMap.value[columnsKey]
 			setElementStyle(tr, columnsConfig.containerStyle)
 			setElementStyle(div, columnsConfig.style)
 			div.style.width = pageConfig.value.style.width || 'auto'
 			div.style.margin = '0 auto'
-			const childTable = document.createElement('table')
+			const childTable = inertDoc.createElement('table')
 			childTable.style.width = '100%'
 			childTable.style.borderSpacing = '0'
-			const childTableTr = document.createElement('tr')
+			const childTableTr = inertDoc.createElement('tr')
 			columns.children.forEach(cellKey => {
 				childTableTr.appendChild(tdMap[cellKey].dom)
 			})
@@ -74,8 +77,8 @@ export const useHtml = () => {
 	}
 
 	const cellToCopyright = () => {
-		const tr = document.createElement('tr')
-		const td = document.createElement('td')
+		const tr = inertDoc.createElement('tr')
+		const td = inertDoc.createElement('td')
 		render(copyrightVNode, td)
 		tr.appendChild(td)
 		return tr
@@ -86,7 +89,7 @@ export const useHtml = () => {
 		const tdMap: Record<string, { dom: HTMLElement }> = {}
 		Object.entries(cellMap.value).forEach(([cellKey, cell]) => {
 			// 生成cell的单元格td
-			const cellTd = document.createElement('td')
+			const cellTd = inertDoc.createElement('td')
 			// 设置单元格宽度
 			cellTd.style.width = `${cell.width}%`
 			// 设置单元格样式
@@ -120,7 +123,7 @@ export const useHtml = () => {
 			const block = blockMap.value[blockKey]
 			const blockConfig = blockConfigMap.value[blockKey]
 
-			const containerDom = document.createElement('div')
+			const containerDom = inertDoc.createElement('div')
 			setElementStyle(containerDom, blockConfig.containerStyle)
 
 			switch (block.type) {
@@ -176,7 +179,7 @@ export const useHtml = () => {
 	 * @description 按钮组件
 	 */
 	const buttonToElement = (config: BaseConfig) => {
-		const elDom = document.createElement('a')
+		const elDom = inertDoc.createElement('a')
 		elDom.href = config.attr.href ?? ''
 		elDom.target = config.attr.target ?? ''
 		elDom.innerHTML = setDefaultStyle(config.attr.content ?? '')
@@ -188,7 +191,7 @@ export const useHtml = () => {
 	 * @description 链接组件
 	 */
 	const linkToElement = (config: BaseConfig) => {
-		const elDom = document.createElement('a')
+		const elDom = inertDoc.createElement('a')
 		elDom.href = config.attr.href ?? ''
 		elDom.target = config.attr.target ?? ''
 		elDom.innerHTML = setDefaultStyle(config.attr.content ?? '')
@@ -200,7 +203,7 @@ export const useHtml = () => {
 	 * @description 分割线组件
 	 */
 	const dividerToElement = (config: BaseConfig) => {
-		const elDom = document.createElement('hr')
+		const elDom = inertDoc.createElement('hr')
 		setElementStyle(elDom, config.style)
 		return elDom
 	}
@@ -209,7 +212,7 @@ export const useHtml = () => {
 	 * @description Header组件
 	 */
 	const headerToElement = (config: BaseConfig) => {
-		const elDom = document.createElement('div')
+		const elDom = inertDoc.createElement('div')
 		elDom.innerHTML = setDefaultStyle(config.attr.content ?? '')
 		setElementStyle(elDom, config.style)
 		return elDom
@@ -219,7 +222,7 @@ export const useHtml = () => {
 	 * @description 文本组件
 	 */
 	const textToElement = (config: BaseConfig) => {
-		const elDom = document.createElement('div')
+		const elDom = inertDoc.createElement('div')
 		elDom.innerHTML = setDefaultStyle(config.attr.content ?? '')
 		setElementStyle(elDom, config.style)
 		return elDom
@@ -229,11 +232,11 @@ export const useHtml = () => {
 	 * @description 图片组件
 	 */
 	const imageToElement = (config: BaseConfig) => {
-		const elDom = document.createElement('img')
+		const elDom = inertDoc.createElement('img')
 		elDom.src = config.attr.src ?? ''
 		elDom.alt = config.attr.alt ?? ''
 		if (config.attr.href) {
-			const aDom = document.createElement('a')
+			const aDom = inertDoc.createElement('a')
 			aDom.href = config.attr.href ?? ''
 			aDom.target = config.attr.target ?? ''
 			elDom.style.width = '100%'
@@ -249,9 +252,9 @@ export const useHtml = () => {
 	 * @description 菜单组件
 	 */
 	const menuToElement = (config: BaseConfig) => {
-		const elDom = document.createElement('div')
+		const elDom = inertDoc.createElement('div')
 		config.attr.links?.forEach(item => {
-			const linkDom = document.createElement('a')
+			const linkDom = inertDoc.createElement('a')
 			setElementStyle(linkDom, config.style)
 			linkDom.href = item.href
 			linkDom.target = config.attr.target ?? ''

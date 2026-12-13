@@ -85,8 +85,9 @@ const columns: DataTableColumns<any> = [
 		key: 'video_url',
 		width: 100,
 		render: (row) => {
-			if (row.video_url) {
-				return <NButton text type="primary" tag="a" href={row.landing_page_url} target="_blank">View</NButton>
+			// landing_page_url 来自联系人属性（可经公开订阅接口写入）：只放行 http/https，挡住 javascript: 链接
+			if (row.video_url && /^https?:\/\//i.test(row.landing_page_url || '')) {
+				return <NButton text type="primary" tag="a" href={row.landing_page_url} target="_blank" rel="noopener noreferrer">View</NButton>
 			}
 			return '-'
 		},

@@ -183,10 +183,11 @@
 							</n-button>
 						</div>
 						<n-scrollbar style="height: calc(100% - 40px)">
-							<div v-if="previewStatus == 'view' && isChat" v-html="previewCode"></div>
+							<!-- AI 生成的 HTML 不可信（可被抓取网页里的提示词注入左右）：只在无脚本、非同源的沙箱 iframe 里预览 -->
 							<iframe
-								v-else-if="previewStatus == 'view' && !isChat"
+								v-if="previewStatus == 'view'"
 								:srcdoc="previewCode"
+								sandbox="allow-popups allow-popups-to-escape-sandbox"
 								frameborder="0"
 								class="w-100%"
 								style="height: calc(100vh - 224px)"></iframe>

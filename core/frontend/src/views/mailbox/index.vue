@@ -53,6 +53,7 @@ import { useCopy } from '@/hooks/useCopy'
 import { useDataTable } from '@/hooks/useDataTable'
 import { deleteMailbox, getMailboxList, updateMailbox } from '@/api/modules/mailbox'
 import { MailBox, MailBoxParams } from './interface'
+import { buildWebmailUrl } from './webmail'
 
 import TablePassword from '@/components/base/bt-table-password/index.vue'
 import DomainSelect from './components/DomainSelect.vue'
@@ -139,7 +140,7 @@ const columns = ref<DataTableColumns<MailBox>>([
 						onClick={() => {
 							copyText(
 								t('mailbox.loginInfo.template', {
-									webmail: window.location.origin + '/roundcube',
+									webmail: buildWebmailUrl(row.mx, window.location.origin),
 									username: row.username,
 									password: row.password,
 									mx: row.mx,

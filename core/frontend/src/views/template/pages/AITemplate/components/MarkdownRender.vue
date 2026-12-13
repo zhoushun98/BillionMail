@@ -48,8 +48,10 @@ const codeRef = ref()
 const languageTit = ref('')
 const codeHtml = ref('')
 
+// html: false —— AI 回复里的原始 HTML 一律转义显示：结果经 v-html 渲染进后台页面，
+// 而模型输出可被抓取网页里的提示词注入左右（<img onerror> 即可窃取登录 token）
 const md = markdownit({
-	html: true,
+	html: false,
 	linkify: true,
 	typographer: true,
 	langPrefix: 'language-',
