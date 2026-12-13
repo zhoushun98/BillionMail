@@ -206,9 +206,15 @@ func Start(ctx context.Context) (err error) {
 		}
 	}))
 
-	gtimer.AddOnce(1*time.Minute, safeJob(ctx, "relay.EnsurePostfixConfExists", func() {
+	// 先同步 core 管理的 postfix 查表配置（凭据跟随 .env），再检查邮件协议加固：
+	// 加固要引用其中两个查表，顺序不能反。启动一分钟后执行一次，之后定期复查——
+	// 已经到位时只读配置；被改回去的项、上次因为服务还没起来而推迟的项会在复查时补上。
+	mailConfigJob := func() {
 		relay.EnsurePostfixConfExists(ctx)
-	}))
+		mail_service.EnforceMailHardening(ctx)
+	}
+	gtimer.AddOnce(1*time.Minute, safeJob(ctx, "mail_service.EnforceMailHardening", mailConfigJob))
+	gtimer.Add(10*time.Minute, safeJob(ctx, "mail_service.EnforceMailHardening", mailConfigJob))
 
 	// Video generation pipeline orchestrator
 	gtimer.Add(30*time.Second, safeJob(ctx, "video_gen.ProcessVideoJobs", func() {

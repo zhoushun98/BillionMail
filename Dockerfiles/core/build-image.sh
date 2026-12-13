@@ -46,7 +46,7 @@ cp "$REPO_ROOT/core/billionmail-${TARGETARCH}" "$STAGE/core/"
 for dir in manifest languages public resource template; do
     cp -R "$REPO_ROOT/core/$dir" "$STAGE/core/$dir"
 done
-for file in Dockerfile core.sh stop-supervisor.sh restart_fail2ban.sh supervisord.conf fail2ban.conf; do
+for file in Dockerfile core.sh stop-supervisor.sh restart_fail2ban.sh mail_auth_logs.sh supervisord.conf fail2ban.conf; do
     cp "$REPO_ROOT/Dockerfiles/core/$file" "$STAGE/$file"
 done
 

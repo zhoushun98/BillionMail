@@ -51,7 +51,16 @@ TZ=Etc/UTC
 IPV4_NETWORK=172.66.1
 
 # Enable fail2ban Access restrictions, specify that the IP exceeds the access limit
+# Also bans sources that keep failing mail logins (SMTP AUTH / IMAP / POP3) on the mail ports.
 FAIL2BAN_INIT=y
+
+# Mail protocol hardening, enforced by core after it starts:
+#   - an authenticated sender may only use its own address (or an alias pointing to it)
+#   - port 25 offers SMTP AUTH to the internal network only; mail clients use 465 / 587
+#   - IMAP / POP3 refuse plaintext logins on connections without TLS
+#   - VRFY is disabled, recipient lookups no longer treat _ and % as wildcards
+# Set to n to stop core from enforcing it (settings already applied are not reverted).
+MAIL_HARDENING=y
 
 # Console ip whitelist   Disabled:false  Enabled:true
 IP_WHITELIST_ENABLE=false

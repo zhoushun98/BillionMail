@@ -398,6 +398,11 @@ func (d *DockerAPI) ExecHostShellCommand(ctx context.Context, shellCommand strin
 
 // cleanupContainer cleans up the temporary container
 func (d *DockerAPI) cleanupContainer(ctx context.Context, containerID string) {
+	// 清理不能跟着调用方的 ctx 一起失效：调用方超时或取消后，这个特权临时容器照样要删掉，
+	// 否则会一直留在宿主机上
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+
 	// Stop container
 	timeout := 1 // 1 second timeout
 	_ = d.client.ContainerStop(ctx, containerID, container.StopOptions{Timeout: &timeout})

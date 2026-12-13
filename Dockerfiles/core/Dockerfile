@@ -21,6 +21,7 @@ COPY core/template /opt/billionmail/core/template
 COPY stop-supervisor.sh /stop-supervisor.sh
 COPY core.sh /core.sh
 COPY restart_fail2ban.sh /restart_fail2ban.sh
+COPY mail_auth_logs.sh /mail_auth_logs.sh
 
 # Install dependencies (using Alpine's apk package manager)
 RUN apk add --no-cache \
@@ -36,7 +37,7 @@ RUN apk add --no-cache \
     iptables \
     ipset \
     && rm -rf /var/cache/apk/* \
-    && chmod +x /stop-supervisor.sh /core.sh /restart_fail2ban.sh /opt/billionmail/core/billionmail
+    && chmod +x /stop-supervisor.sh /core.sh /restart_fail2ban.sh /mail_auth_logs.sh /opt/billionmail/core/billionmail
 
 # Copy file
 

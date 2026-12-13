@@ -132,12 +132,15 @@ if docker exec "$PG" psql -U "$SUPER_USER" -d "$DBNAME" -At -c "select 1" </dev/
 fi
 echo "    免密连接已被拒绝"
 
-# postfix 的 6 个 virtual_* 查表配置由容器启动脚本按 .env 重新生成；中继用的这两个归 core 管，
-# 旧版 core 只在文件缺失时创建，账号换了也不会更新——漏改会让开启中继的机器外发全部 451。
-echo "==> 同步 postfix 中继查表配置中的数据库账号"
+# postfix 的 6 个 virtual_* 查表配置由容器启动脚本按 .env 重新生成；下面这几个归 core 管
+# （中继用的两个，以及邮件协议加固用的发信人绑定、等值别名两个）。旧版 core 只在文件缺失时创建，
+# 账号换了也不会更新——漏改会让收信、认证发信或开启中继的机器外发全部 451。
+CORE_SQL_MAPS="pgsql_sender_relay_maps pgsql_sender_transport_maps pgsql_sender_login_maps pgsql_virtual_alias_maps_exact"
+echo "==> 同步 core 管理的 postfix 查表配置中的数据库账号"
 CUR_USER=$(env_get DBUSER)
 CUR_PASS=$(env_get DBPASS)
-for f in conf/postfix/sql/pgsql_sender_relay_maps.cf conf/postfix/sql/pgsql_sender_transport_maps.cf; do
+for m in $CORE_SQL_MAPS; do
+    f="conf/postfix/sql/$m.cf"
     [ -f "$f" ] || continue
     cp -a "$f" "$f.bak-$TS"
     chmod 600 "$f.bak-$TS"
@@ -156,12 +159,12 @@ docker compose up -d --force-recreate core-billionmail postfix-billionmail dovec
 
 echo "==> 验证 postfix 能用新账号查表"
 sleep 10
-for m in pgsql_sender_relay_maps pgsql_sender_transport_maps; do
+for m in $CORE_SQL_MAPS; do
     [ -f "conf/postfix/sql/$m.cf" ] || continue
     # postmap -q 没查到和连库失败的退出码都是 1，只能看输出：查询成功时不会有 warning/fatal
     out=$(docker compose exec -T postfix-billionmail postmap -q "postmaster@example.invalid" "pgsql:/etc/postfix/sql/$m.cf" </dev/null 2>&1 || true)
     if printf '%s' "$out" | grep -qE 'warning:|fatal:'; then
-        echo "错误：postfix 用 $m.cf 查表失败，外发可能被 451 拒绝：" >&2
+        echo "错误：postfix 用 $m.cf 查表失败，收发信可能被 451 拒绝：" >&2
         printf '%s\n' "$out" | head -3 >&2
         exit 1
     fi
