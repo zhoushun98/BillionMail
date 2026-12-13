@@ -3,6 +3,9 @@ package maillog_stat
 import (
 	"billionmail-core/internal/model/entity"
 	"billionmail-core/internal/service/contact_activity"
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/net/ghttp"
@@ -91,14 +94,7 @@ func CampaignEventHandler(r *ghttp.Request, encStr string) {
 			// It's from API
 			groupId = 0
 		} else {
-			var tasks *entity.EmailTask
-			err = g.DB().Model("email_tasks").Where("id", data.CampaignId).Scan(&tasks)
-			if err != nil {
-				g.Log().Error(ctx, "Failed to get email task info: ", err)
-				groupId = 0
-			} else {
-				groupId = tasks.GroupId
-			}
+			groupId = taskGroupID(ctx, data.CampaignId)
 		}
 		// Update contact activity when email is opened (user interaction)
 		contact_activity.UpdateActivityByEmailAndGroup(data.Recipient, groupId)
@@ -126,14 +122,7 @@ func CampaignEventHandler(r *ghttp.Request, encStr string) {
 			// It's from API
 			groupId = 0
 		} else {
-			var tasks *entity.EmailTask
-			err = g.DB().Model("email_tasks").Where("id", data.CampaignId).Scan(&tasks)
-			if err != nil {
-				g.Log().Error(ctx, "Failed to get email task info: ", err)
-				groupId = 0
-			} else {
-				groupId = tasks.GroupId
-			}
+			groupId = taskGroupID(ctx, data.CampaignId)
 		}
 		g.Log().Debug(ctx, "开始记录活跃时间 !!! Click event data: ", data.Recipient, "组->", groupId)
 		// Update contact activity when link is clicked (user interaction)
@@ -151,6 +140,20 @@ func CampaignEventHandler(r *ghttp.Request, encStr string) {
 const maxTrackingTokenLen = 8192
 
 // writeTrackingPixel 输出 1x1 透明 PNG。
+// taskGroupID 返回群发任务所属分组；任务已删除时返回 0。
+// 以前 Scan 到 *entity.EmailTask：查不到记录时指针仍为 nil，接着读 GroupId 空指针 panic，
+// 已删除任务的邮件里签名有效的打开/点击链接一律 500、点击不跳转。
+func taskGroupID(ctx context.Context, campaignID int) int {
+	var task entity.EmailTask
+	if err := g.DB().Model("email_tasks").Where("id", campaignID).Scan(&task); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			g.Log().Error(ctx, "Failed to get email task info: ", err)
+		}
+		return 0
+	}
+	return task.GroupId
+}
+
 func writeTrackingPixel(r *ghttp.Request) {
 	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
 	img.Set(0, 0, color.Transparent)

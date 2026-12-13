@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/gogf/gf/v2/errors/gerror"
+	"github.com/gogf/gf/v2/util/grand"
 )
 
 func (c *ControllerV1) ImportMailbox(ctx context.Context, req *v1.ImportMailboxReq) (res *v1.ImportMailboxRes, err error) {
@@ -117,8 +118,11 @@ func (c *ControllerV1) ImportMailbox(ctx context.Context, req *v1.ImportMailboxR
 			}
 		}
 
-		if mailboxes[i].Password == "" {
-			mailboxes[i].Password = "123456"
+		// 文件里没给口令时以前统一补 "123456" 并直接启用，任何人都能用它登录 IMAP/SMTP/Webmail。
+		// 改为随机口令（管理员可在邮箱列表“复制登录信息”查看）；只给了 password_encode 的行
+		// 交给 AddImport 解码，不能先补默认值（否则明文会被原样写进 password 列）
+		if mailboxes[i].Password == "" && mailboxes[i].PasswordEncode == "" {
+			mailboxes[i].Password = grand.S(16)
 		}
 
 		if mailboxes[i].IsAdmin == 0 {

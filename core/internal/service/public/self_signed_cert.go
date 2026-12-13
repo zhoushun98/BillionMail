@@ -8,8 +8,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"github.com/gogf/gf/v2/frame/g"
-	"io/fs"
 	"math/big"
 	random "math/rand"
 	"net"
@@ -67,14 +67,14 @@ func (sp *selfSignedCertProvider) createOffline() error {
 		return err
 	}
 
-	err = os.WriteFile(sp.certFile, csr, fs.ModePerm)
+	err = os.WriteFile(sp.certFile, csr, 0644)
 
 	if err != nil {
 		g.Log().Error(context.Background(), "Failed to generate self-signed certificate:", err)
 		return err
 	}
 
-	err = os.WriteFile(sp.privateKeyFile, key, fs.ModePerm)
+	err = os.WriteFile(sp.privateKeyFile, key, 0600) // 私钥以前是 ModePerm（实际 0755），本机任意用户可读
 
 	if err != nil {
 		g.Log().Error(context.Background(), "Failed to generate self-signed certificate:", err)
@@ -234,8 +234,13 @@ func (sp *selfSignedCertProvider) generateCACert(templateCert *x509.Certificate)
 
 // generateCert issues certificate using CA
 func (sp *selfSignedCertProvider) generateCert(rootCert, templateCert *x509.Certificate, rootKey *rsa.PrivateKey) ([]byte, []byte, error) {
-	// Generate key pair
-	priKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	// 取不到服务器 IP 时模板为 nil，CreateCertificate 会空指针 panic，core 启动即崩溃
+	if rootCert == nil || templateCert == nil || rootKey == nil {
+		return nil, nil, errors.New("certificate template is not available")
+	}
+
+	// Generate key pair（以前是 RSA 1024，强度不足）
+	priKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, nil, err
 	}

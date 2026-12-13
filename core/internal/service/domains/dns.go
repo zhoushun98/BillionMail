@@ -69,7 +69,7 @@ func ValidateTXTRecord(record v1.DNSRecord, domain string) bool {
 		// Match DMARC Record
 		for _, txt := range txtRecords {
 			txtl := strings.ToLower(txt)
-			if strings.HasPrefix(txtl, "v=dmarc") && (strings.Contains(vl, "p=quarantine") || strings.Contains(vl, "q=reject")) && strings.Contains(vl, "rua=") {
+			if strings.HasPrefix(txtl, "v=dmarc") && dmarcPolicyEnforced(txtl) {
 				return true
 			}
 		}

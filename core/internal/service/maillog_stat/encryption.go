@@ -77,6 +77,11 @@ func Decrypt(data string, result interface{}) (err error) {
 
 	mode := cipher.NewCBCDecrypter(block, iv)
 	ciphertext := dataAes[16 : dataAesLen-16]
+	// 空数据段或非整块时 CryptBlocks / 去填充会 panic（令牌来自未认证的 /pmta 请求）
+	if len(ciphertext) == 0 || len(ciphertext)%block.BlockSize() != 0 {
+		err = fmt.Errorf("invalid data length")
+		return
+	}
 
 	plaintext := make([]byte, len(ciphertext))
 	mode.CryptBlocks(plaintext, ciphertext)
@@ -111,6 +116,9 @@ func PKCS7Padding(data []byte, blockSize int) []byte {
 
 func PKCS7UnPadding(data []byte, blockSize int) []byte {
 	length := len(data)
+	if length == 0 {
+		return data
+	}
 	pad := int(data[length-1])
 
 	if pad < 1 || pad > blockSize {

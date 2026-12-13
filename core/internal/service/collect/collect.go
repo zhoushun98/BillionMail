@@ -4,10 +4,23 @@ import (
 	"billionmail-core/internal/service/public"
 	"context"
 	"github.com/gogf/gf/v2/frame/g"
+	"os"
 	"time"
 )
 
+// usageReportEnvKey 打开使用量上报的环境变量，只有值为 "1" 时才上报
+const usageReportEnvKey = "BILLIONMAIL_USAGE_REPORT"
+
+// usageReportEnabled 使用量上报默认关闭：以前没有任何开关，每 2 小时把发信量、中继数发给 www.aapanel.com
+func usageReportEnabled() bool {
+	return os.Getenv(usageReportEnvKey) == "1"
+}
+
 func Collect(ctx context.Context) {
+	if !usageReportEnabled() {
+		return
+	}
+
 	g.Log().Debug(ctx, "Collecting mail sent and relay counts")
 
 	apiBase := "https://www.aapanel.com/api/panel/submit_feature_invoked"

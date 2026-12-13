@@ -45,9 +45,14 @@ func (d *DockerAPI) StartContainer(ctx context.Context, containerID string) erro
 	return d.client.ContainerStart(ctx, containerID, container.StartOptions{})
 }
 
+// containerStopTimeoutSeconds 停止/重启容器时等待优雅退出的秒数。
+// StopOptions.Timeout 的单位是秒：以前写成 gconv.Int(10*time.Second) 得到 10000000000，
+// 守护进程再乘 time.Second 溢出成负数，结果立即 SIGKILL，pgsql、dovecot 来不及落盘。
+const containerStopTimeoutSeconds = 10
+
 // StopContainer stops a container
 func (d *DockerAPI) StopContainer(ctx context.Context, containerID string) error {
-	timeout := gconv.Int(10 * time.Second)
+	timeout := containerStopTimeoutSeconds
 	return d.client.ContainerStop(ctx, containerID, container.StopOptions{
 		Timeout: &timeout,
 	})
@@ -55,7 +60,7 @@ func (d *DockerAPI) StopContainer(ctx context.Context, containerID string) error
 
 // RestartContainer restarts a container
 func (d *DockerAPI) RestartContainer(ctx context.Context, containerID string) error {
-	timeout := gconv.Int(10 * time.Second)
+	timeout := containerStopTimeoutSeconds
 	return d.client.ContainerRestart(ctx, containerID, container.StopOptions{
 		Timeout: &timeout,
 	})
@@ -213,6 +218,31 @@ func (d *DockerAPI) ListContainers(ctx context.Context) ([]container.Summary, er
 		All:     true,
 		Filters: args,
 	})
+}
+
+// FindProjectContainer 只在本项目的容器（ListContainers 的结果）里按完整 ID 或容器名查找。
+// 接口传入的 container_id 不能指向宿主机上的其他容器；也不接受 ID 前缀，避免歧义。
+func (d *DockerAPI) FindProjectContainer(ctx context.Context, idOrName string) (*container.Summary, error) {
+	containers, err := d.ListContainers(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	name := strings.TrimPrefix(idOrName, "/")
+	if name != "" {
+		for i := range containers {
+			if containers[i].ID == idOrName {
+				return &containers[i], nil
+			}
+			for _, n := range containers[i].Names {
+				if strings.TrimPrefix(n, "/") == name {
+					return &containers[i], nil
+				}
+			}
+		}
+	}
+
+	return nil, fmt.Errorf("container %q is not a BillionMail container", idOrName)
 }
 
 // GetContainerByName gets a container by its name

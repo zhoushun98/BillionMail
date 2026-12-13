@@ -22,6 +22,13 @@ import (
 )
 
 func Add(ctx context.Context, mailbox *v1.Mailbox) (err error) {
+	mailbox.Username = strings.ToLower(mailbox.Username)
+	mailbox.LocalPart = strings.ToLower(mailbox.LocalPart)
+	mailbox.Domain = strings.ToLower(mailbox.Domain)
+	if err = validateMailboxIdentity(mailbox); err != nil {
+		return err
+	}
+
 	// Encode password
 	mailbox.PasswordEncode = PasswdEncode(ctx, mailbox.Password)
 
@@ -58,6 +65,14 @@ func Add(ctx context.Context, mailbox *v1.Mailbox) (err error) {
 }
 
 func Update(ctx context.Context, mailbox *v1.Mailbox) (err error) {
+	mailbox.Username = strings.ToLower(mailbox.Username)
+	mailbox.LocalPart = strings.ToLower(mailbox.LocalPart)
+	mailbox.Domain = strings.ToLower(mailbox.Domain)
+	// local_part/domain 会拼成 maildir 路径并据此建目录、chown、写 maildirsize
+	if err = validateMailboxIdentity(mailbox); err != nil {
+		return err
+	}
+
 	mailbox.UpdateTime = time.Now().Unix()
 	if mailbox.Password != "" {
 		mailbox.PasswordEncode = PasswdEncode(ctx, mailbox.Password)
@@ -411,6 +426,10 @@ func AddImport(ctx context.Context, mailbox *v1.Mailbox) (err error) {
 	}
 	mailbox.LocalPart = strings.ToLower(mailbox.LocalPart)
 	mailbox.Domain = strings.ToLower(mailbox.Domain)
+	// 导入文件里的 username/domain/local_part 完全由文件控制，以前不做任何校验
+	if err = validateMailboxIdentity(mailbox); err != nil {
+		return err
+	}
 
 	now := time.Now().Unix()
 	mailbox.CreateTime = now
@@ -443,9 +462,8 @@ func NormalizeMailboxes() (err error) {
 	return
 }
 
-func maildirRoot(m *v1.Mailbox) string {
-	vmailRoot := public.AbsPath("../vmail-data")
-	return filepath.Join(vmailRoot, m.Domain, m.LocalPart)
+func maildirRoot(m *v1.Mailbox) (string, error) {
+	return safeMaildirRoot(vmailRootPath(), m.Domain, m.LocalPart)
 }
 
 func atomicWriteMaildirsize(path string, content []byte) error {
@@ -458,7 +476,10 @@ func atomicWriteMaildirsize(path string, content []byte) error {
 }
 
 func ensureMaildirAndQuotaFile(ctx context.Context, m *v1.Mailbox) error {
-	root := maildirRoot(m)
+	root, err := maildirRoot(m)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(root, 0755); err != nil {
 		return err
 	}
@@ -488,7 +509,10 @@ func ensureMaildirAndQuotaFile(ctx context.Context, m *v1.Mailbox) error {
 }
 
 func updateMaildirQuotaHeader(ctx context.Context, m *v1.Mailbox) error {
-	root := maildirRoot(m)
+	root, err := maildirRoot(m)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(root, 0755); err != nil {
 		return err
 	}

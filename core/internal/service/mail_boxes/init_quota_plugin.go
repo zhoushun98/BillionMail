@@ -224,7 +224,11 @@ func AddMaildirsizeFileForAllMailboxes(ctx context.Context) error {
 	vmailRoot := public.AbsPath("../vmail-data")
 
 	for _, r := range rows {
-		userDir := filepath.Join(vmailRoot, r.Domain, r.LocalPart)
+		// 库里的 domain/local_part 曾经可经未锚定的校验写入 ../，路径越出 vmail 目录的跳过
+		userDir, err := safeMaildirRoot(vmailRoot, r.Domain, r.LocalPart)
+		if err != nil {
+			continue
+		}
 		maildirsizePath := filepath.Join(userDir, "maildirsize")
 
 		//if !public.IsDir(userDir) {

@@ -512,6 +512,9 @@ func (e *TaskExecutor) ResumeTask(taskId int) error {
 
 // getTaskIdFromContext
 func (e *TaskExecutor) getTaskIdFromContext(ctx context.Context) (int, error) {
+	// 注册/移除执行器都在写这个 map，无锁遍历会触发不可恢复的 concurrent map iteration and map write
+	taskExecutorsMutex.RLock()
+	defer taskExecutorsMutex.RUnlock()
 	for id, executor := range taskExecutors {
 		if executor == e {
 			return id, nil

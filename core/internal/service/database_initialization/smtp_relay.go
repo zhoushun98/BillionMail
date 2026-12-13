@@ -137,7 +137,7 @@ func cleanupAndIndexRelayDomainMapping(ctx context.Context) error {
 	return nil
 }
 
-func migrateRelayData(ctx context.Context) error {
+func migrateRelayData(ctx context.Context) (retErr error) {
 
 	existsOld := checkTableExists(ctx, "bm_relay")
 	if !existsOld {
@@ -198,8 +198,9 @@ func migrateRelayData(ctx context.Context) error {
 	if err != nil {
 		return gerror.Wrap(err, "Failed to begin transaction")
 	}
+	// 循环里的 := 会遮蔽外层 err，defer 必须看命名返回值，否则失败时既不提交也不回滚、连接泄漏
 	defer func() {
-		if err != nil {
+		if retErr != nil {
 			_ = tx.Rollback()
 			g.Log().Error(ctx, "Transaction rolled back during data migration")
 		}
@@ -325,11 +326,13 @@ func RenameRelayTable(ctx context.Context) error {
 
 	existsNew := checkTableExists(ctx, "bm_relay")
 	if !existsNew {
-		return gerror.New("Table bm_relay does not exist, no need to rename")
+		// 新装系统没有旧表，无需重命名
+		return nil
 	}
 
+	// 以前写成 !existsOld，旧表永远不会被重命名，每次启动都报错
 	existsOld := checkTableExists(ctx, "bm_relay_old")
-	if !existsOld {
+	if existsOld {
 		return gerror.New("Table bm_relay_old already exists, skipping rename operation")
 	}
 

@@ -294,9 +294,12 @@ func TestOverview_FilterAndPrepareTimeSection(t *testing.T) {
 		assert.Equal(t, end, e)
 	})
 
-	t.Run("panic on startTime > endTime", func(t *testing.T) {
-		assert.Panics(t, func() {
-			o.filterAndPrepareTimeSection(200, 100)
+	// 以前直接 panic（请求参数即可触发）；现在交换起止时间
+	t.Run("swap when startTime > endTime", func(t *testing.T) {
+		assert.NotPanics(t, func() {
+			s, e := o.filterAndPrepareTimeSection(200, 100)
+			assert.Equal(t, int64(100), s)
+			assert.Equal(t, int64(200), e)
 		})
 	})
 }

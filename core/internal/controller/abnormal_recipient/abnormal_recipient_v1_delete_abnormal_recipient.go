@@ -12,6 +12,11 @@ import (
 func (c *ControllerV1) DeleteAbnormalRecipient(ctx context.Context, req *v1.DeleteAbnormalRecipientReq) (res *v1.DeleteAbnormalRecipientRes, err error) {
 	res = &v1.DeleteAbnormalRecipientRes{}
 	abnormalRecipient, _ := abnormal_recipient.GetAbnormalRecipient(ctx, req.Id)
+	// 记录不存在时以前直接解引用 nil（前端重复点删除就会 500）
+	if abnormalRecipient == nil {
+		res.SetError(gerror.New(public.LangCtx(ctx, "Failed to remove exception recipient: {}", "not found")))
+		return
+	}
 	err = abnormal_recipient.Delete(ctx, req.Id)
 	if err != nil {
 		res.SetError(gerror.New(public.LangCtx(ctx, "Failed to remove exception recipient: {}", err.Error())))

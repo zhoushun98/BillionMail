@@ -30,8 +30,9 @@ func (o *Overview) filterAndPrepareTimeSection(startTime, endTime int64) (int64,
 		endTime = time.Now().Unix()
 	}
 
+	// 以前直接 panic：请求参数就能触发，被定时任务调用时还会让进程退出
 	if startTime > endTime {
-		panic(public.Lang("end_time must greater than start_time"))
+		startTime, endTime = endTime, startTime
 	}
 
 	// Maximum time range is 1 year

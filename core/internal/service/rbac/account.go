@@ -325,6 +325,10 @@ func GetCurrentAccount(ctx context.Context) (acc *model.Account, err error) {
 	if err = g.DB().Model("account").Where("account_id = ?", accountId).Scan(&acc); err != nil {
 		return nil, fmt.Errorf("failed to get account: %w", err)
 	}
+	// 账号已删除而 token 仍有效时以前返回 (nil, nil)，调用方在定时任务里解引用会让进程退出
+	if acc == nil {
+		return nil, fmt.Errorf("account %d not found", accountId)
+	}
 
 	return
 }

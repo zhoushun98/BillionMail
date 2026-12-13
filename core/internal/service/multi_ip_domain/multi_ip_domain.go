@@ -414,7 +414,12 @@ func ReapplyAllIptablesRules(ctx context.Context) {
 	g.Log().Info(ctx, "iptables rules update completed")
 }
 
-func addNewRules(ctx context.Context, dk *docker.DockerAPI, configs []SubnetIP) error {
+// hostCommandExecutor 是在宿主机上执行命令的能力（*docker.DockerAPI 实现了它），便于测试注入
+type hostCommandExecutor interface {
+	ExecHostCommand(ctx context.Context, command []string) (*docker.HostCommandResult, error)
+}
+
+func addNewRules(ctx context.Context, dk hostCommandExecutor, configs []SubnetIP) error {
 	addedCount := 0
 
 	for _, config := range configs {
@@ -441,16 +446,19 @@ func addNewRules(ctx context.Context, dk *docker.DockerAPI, configs []SubnetIP) 
 }
 
 // Delete all SNAT rules with the "billionmail-outbound" comment
-func deleteOldRules(ctx context.Context, dk *docker.DockerAPI) error {
+func deleteOldRules(ctx context.Context, dk hostCommandExecutor) error {
 
 	// List rules in POSTROUTING chain with line numbers
 	listCmd := []string{
 		"chroot", "/host_root", "/sbin/iptables", "-t", "nat", "-L", "POSTROUTING", "-n", "--line-numbers",
 	}
 	result, err := dk.ExecHostCommand(ctx, listCmd)
-	if err != nil || result.ExitCode != 0 {
-
+	if err != nil {
 		return err
+	}
+	if result.ExitCode != 0 {
+		// 以前退出码非零时返回的是值为 nil 的 err，调用方会误以为成功
+		return fmt.Errorf("failed to list POSTROUTING rules, exit code %d: %s", result.ExitCode, result.Output)
 	}
 
 	var ruleNumbers []int
@@ -503,9 +511,11 @@ func deleteOldRules(ctx context.Context, dk *docker.DockerAPI) error {
 			"chroot", "/host_root", "/sbin/iptables", "-t", "nat", "-D", "POSTROUTING", strconv.Itoa(num),
 		}
 		result, err := dk.ExecHostCommand(ctx, deleteCmd)
-		if err != nil || result.ExitCode != 0 {
+		// err 非空时 result 为 nil，必须先判断 err，否则空指针 panic 会让定时任务所在的 core 进程退出
+		if err != nil {
+			g.Log().Error(ctx, "Failed to delete rule - Line number:", num, "Error:", err)
+		} else if result.ExitCode != 0 {
 			g.Log().Error(ctx, "Failed to delete rule - Line number:", num, "Error message:", result.Output)
-
 		} else {
 			deletedCount++
 		}
