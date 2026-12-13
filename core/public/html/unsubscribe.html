@@ -132,15 +132,28 @@
         const regex = /([^&=]+)=([^&]*)/g;
         let m;
         while ((m = regex.exec(queryString))) {
-            params[decodeURIComponent(m[1])] = decodeURIComponent(m[2]);
+            // 链接里的 email 参数没有做 URL 编码，含 % 时 decodeURIComponent 会抛异常，跳过即可
+            try {
+                params[decodeURIComponent(m[1])] = decodeURIComponent(m[2]);
+            } catch (e) {}
         }
         return params;
     }
 
+    // 接口地址写死为同源路径。以前取自链接参数 url_type / url_unsubscribe，
+    // 改一下链接就能让页面把退订令牌发到任意站点。
+    const USER_GROUP_API = '/api/unsubscribe/user_group';
+    const UNSUBSCRIBE_API = '/api/unsubscribe';
+
     var params;
     window.onload = function () {
         params = getQueryParams();
-        requestType({ email: this.params.email });
+        if (!params.jwt) {
+            showError('Invalid or missing authentication token');
+            return;
+        }
+        // 分组列表凭退订令牌查询，邮箱由服务端从令牌里取
+        requestType({ jwt: params.jwt });
     };
 
     function renderType(data) {
@@ -174,7 +187,7 @@
     function requestType(reqData) {
         document.getElementById('loading').style.display = 'flex';
 
-        fetch(params.url_type, {
+        fetch(USER_GROUP_API, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -186,7 +199,7 @@
             })
             .then(data => {
                 if (data.success) {
-                    this.renderType(data.data);
+                    this.renderType(data.data || []);
                 } else {
                     this.showError(data.msg);
                 }
@@ -206,7 +219,7 @@
             group_id: value,
         };
 
-        fetch(params.url_unsubscribe, {
+        fetch(UNSUBSCRIBE_API, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',

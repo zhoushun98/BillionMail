@@ -3,61 +3,66 @@ package batch_mail
 import (
 	"billionmail-core/internal/model/entity"
 	"billionmail-core/internal/service/video_outreach"
+	"bytes"
 	"context"
-	"github.com/gogf/gf/v2/frame/g"
-	"github.com/gogf/gf/v2/os/gview"
 	"regexp"
 	"strings"
+	texttpl "text/template"
+
+	"github.com/gogf/gf/v2/frame/g"
 )
 
-// TemplateEngine
+// TemplateEngine 渲染邮件模板。
+//
+// 以前基于 gview：它自带 include 等能读取任意文件的内置函数，而且所有实例共享同一个
+// 内容模板对象（解析后在锁外执行），并发渲染不同内容会串。现在每次渲染都新建一个
+// text/template，只注册 templateFuncMap 里的纯计算函数。
 type TemplateEngine struct {
-	view *gview.View
+	funcs texttpl.FuncMap
 }
 
 // NewTemplateEngine Create new template engine instance
 func NewTemplateEngine() *TemplateEngine {
-	view := gview.New()
+	return &TemplateEngine{funcs: templateFuncMap()}
+}
 
-	// register template functions
-	view.BindFuncMap(g.Map{
-		"get": func(m interface{}, key string) interface{} {
-			// handle map
-			if m, ok := m.(map[string]string); ok {
-				return m[key]
-			}
-			// handle g.Map
-			if m, ok := m.(g.Map); ok {
-				return m[key]
-			}
-			return ""
-		},
-		"UnsubscribeURL": func(data ...interface{}) interface{} {
-			if len(data) > 0 {
-				if m, ok := data[0].(g.Map); ok {
-					if url, ok := m["UnsubscribeURL"].(string); ok {
-						return url
-					}
-				}
-			}
-			return ""
-		},
-	})
-
-	return &TemplateEngine{view: view}
+// render 用一个全新的模板对象解析并执行 content；缺失的变量输出为空串（与 gview 一致）。
+func (e *TemplateEngine) render(content string, data g.Map) (string, error) {
+	if content == "" {
+		return "", nil
+	}
+	tpl, err := texttpl.New("email").Funcs(e.funcs).Parse(content)
+	if err != nil {
+		return "", err
+	}
+	var buf bytes.Buffer
+	if err = tpl.Execute(&buf, data); err != nil {
+		return "", err
+	}
+	return strings.ReplaceAll(buf.String(), "<no value>", ""), nil
 }
 
 // RenderTemplate Render template
 func (e *TemplateEngine) RenderTemplate(ctx context.Context, content string, data g.Map) (string, error) {
-	return e.view.ParseContent(ctx, content, data)
+	return e.render(content, data)
 }
 
 func (e *TemplateEngine) RenderEmailTemplate(ctx context.Context, content string, contact *entity.Contact, task *entity.EmailTask, unsubscribeURL string) (string, error) {
-	return e.RenderEmailTemplateWithAPI(ctx, content, contact, task, unsubscribeURL, nil)
+	return e.renderEmail(ctx, content, contact, task, unsubscribeURL, nil, nil)
+}
+
+// RenderEmailTemplateWithLinks 渲染订阅确认、欢迎、退订通知等邮件。
+// links 里的 ConfirmURL / ResubscribeLink 作为数据传入，由同名模板函数输出，不拼进模板源码。
+func (e *TemplateEngine) RenderEmailTemplateWithLinks(ctx context.Context, content string, contact *entity.Contact, links map[string]string) (string, error) {
+	return e.renderEmail(ctx, content, contact, nil, "", nil, links)
 }
 
 // RenderEmailTemplateWithAPI Render email template with error recovery
 func (e *TemplateEngine) RenderEmailTemplateWithAPI(ctx context.Context, content string, contact *entity.Contact, task *entity.EmailTask, unsubscribeURL string, apiAttribs map[string]interface{}) (string, error) {
+	return e.renderEmail(ctx, content, contact, task, unsubscribeURL, apiAttribs, nil)
+}
+
+func (e *TemplateEngine) renderEmail(ctx context.Context, content string, contact *entity.Contact, task *entity.EmailTask, unsubscribeURL string, apiAttribs map[string]interface{}, links map[string]string) (string, error) {
 	// handle escape characters
 	content = strings.NewReplacer(
 		"\\r\\n", "\n",
@@ -183,6 +188,9 @@ func (e *TemplateEngine) RenderEmailTemplateWithAPI(ctx context.Context, content
 		"VideoOutreach": videoData,
 		"Enrichment":    enrichmentData,
 	}
+	for _, key := range []string{linkKeyConfirm, linkKeyResubscribe} {
+		templateData[key] = links[key]
+	}
 
 	// use template engine to render with error recovery
 	result, err := e.renderWithErrorRecovery(ctx, content, templateData)
@@ -233,14 +241,14 @@ func (e *TemplateEngine) RenderEmailTemplateWithAPI(ctx context.Context, content
 // renderWithErrorRecovery
 func (e *TemplateEngine) renderWithErrorRecovery(ctx context.Context, content string, templateData g.Map) (string, error) {
 	// Start with normal rendering
-	result, err := e.view.ParseContent(ctx, content, templateData)
+	result, err := e.render(content, templateData)
 	if err == nil {
 		return result, nil
 	}
 
 	// Rendering failed. Uninitialized variables were encountered during cleanup.
 	cleanedContent := e.cleanUndefinedVariables(content)
-	result, err = e.view.ParseContent(ctx, cleanedContent, templateData)
+	result, err = e.render(cleanedContent, templateData)
 	if err != nil {
 
 		return content, nil
@@ -252,7 +260,7 @@ func (e *TemplateEngine) renderWithErrorRecovery(ctx context.Context, content st
 // cleanUndefinedVariables
 func (e *TemplateEngine) cleanUndefinedVariables(content string) string {
 	// Allowed retained function names
-	knownFunctions := []string{"UnsubscribeURL"}
+	knownFunctions := []string{linkKeyUnsubscribe, linkKeyConfirm, linkKeyResubscribe}
 	knownVariablePatterns := []string{
 		`\{\{\s*\.\s*Subscriber\s*\.\s*[^\s{}]+[^}]*}}`,
 		`\{\{\s*\.\s*Task\s*\.\s*[^\s{}]+[^}]*}}`,

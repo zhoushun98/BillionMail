@@ -1,20 +1,36 @@
 package batch_mail
 
 import (
+	"billionmail-core/internal/service/public"
 	"context"
-	"crypto/sha256"
+	"crypto/rand"
 	"errors"
 	"fmt"
-	"github.com/gogf/gf/v2/frame/g"
-	"github.com/gogf/gf/v2/os/gctx"
-	"github.com/golang-jwt/jwt/v5"
 	"sync"
 	"time"
+
+	"github.com/gogf/gf/v2/frame/g"
+	"github.com/golang-jwt/jwt/v5"
 )
 
+// 令牌类型声明（typ）。退订令牌和订阅确认令牌用途不同，解析时核对类型，防止互相冒用。
 const (
-	JWT_SECRET_KEY               = "unsubscribe_jwt_secret"
-	SUBSCRIBE_CONFIRM_JWT_SECRET = "subscribe_confirm_jwt_secret"
+	TokenTypeUnsubscribe      = "unsubscribe"
+	TokenTypeSubscribeConfirm = "subscribe_confirm"
+)
+
+// tokenExpiry 两类令牌的有效期
+const tokenExpiry = 30 * 24 * time.Hour
+
+// maxTokenLength 本服务签发的令牌远小于这个长度；超长输入直接拒绝，不替未认证请求做解码。
+const maxTokenLength = 4096
+
+var (
+	errEmptyToken     = errors.New("empty token string")
+	errTokenTooLong   = errors.New("token too long")
+	errWrongTokenType = errors.New("unexpected token type")
+	errMissingEmail   = errors.New("JWT missing email claim")
+	errMissingGroup   = errors.New("JWT missing group_token claim")
 )
 
 type UnsubscribeClaims struct {
@@ -22,284 +38,154 @@ type UnsubscribeClaims struct {
 	TemplateId int    `json:"template_id"`
 	TaskId     int    `json:"task_id"`
 	GroupId    int    `json:"group_id"`
+	Type       string `json:"typ"`
 	jwt.RegisteredClaims
-}
-
-// jwtConfig JWT config structure
-type jwtConfig struct {
-	secret string
-	expiry time.Duration
-}
-
-var (
-	config *jwtConfig
-	once   sync.Once
-)
-
-// getConfig get JWT config singleton
-func getConfig() *jwtConfig {
-	once.Do(func() {
-		config = loadConfig()
-	})
-	return config
-}
-
-// loadConfig load JWT config
-func loadConfig() *jwtConfig {
-	ctx := gctx.New()
-	return &jwtConfig{
-		secret: getOrGenerateSecret(ctx),
-		expiry: 30 * 24 * time.Hour, // 30 days
-	}
-}
-
-// getOrGenerateSecret get or generate secret
-func getOrGenerateSecret(ctx context.Context) string {
-	// 1. get secret from database
-	val, err := g.DB().Model("bm_options").
-		Where("name", JWT_SECRET_KEY).
-		Value("value")
-
-	if err == nil && val != nil && val.String() != "" {
-		return val.String()
-	}
-
-	// 2. generate new secret
-	newSecret := generateSecret(ctx)
-
-	// 3. save to database
-	_, err = g.DB().Model("bm_options").
-		Data(g.Map{
-			"name":  JWT_SECRET_KEY,
-			"value": newSecret,
-		}).
-		Where("name", JWT_SECRET_KEY).
-		WhereNull("value").
-		Insert()
-
-	if err != nil {
-		g.Log().Debug(ctx, "Failed to persist JWT secret to database:", err)
-
-		val, err := g.DB().Model("bm_options").
-			Where("name", JWT_SECRET_KEY).
-			Value("value")
-
-		if err == nil && val != nil && val.String() != "" {
-			return val.String()
-		}
-	} else {
-		g.Log().Info(ctx, "Generated and persisted new JWT unsubscribe secret")
-	}
-
-	return newSecret
-}
-
-// generateSecret generate secret
-func generateSecret(ctx context.Context) string {
-	// use application fixed features as secret components
-	components := []string{
-		"BILLION_MAIL_UNSUBSCRIBE",                            // application identifier
-		g.Cfg().MustGet(ctx, "server.address").String(),       // server address
-		g.Cfg().MustGet(ctx, "server.sessionIdName").String(), // session name
-	}
-
-	// if database config exists, add database name as component
-	if dbName := g.Cfg().MustGet(ctx, "database.name").String(); dbName != "" {
-		components = append(components, dbName)
-	}
-
-	// add server specific information
-	if serverAgent := g.Cfg().MustGet(ctx, "server.serverAgent").String(); serverAgent != "" {
-		components = append(components, serverAgent)
-	}
-
-	// use SHA256 hash all components
-	h := sha256.New()
-	for _, component := range components {
-		h.Write([]byte(component))
-	}
-
-	return fmt.Sprintf("%x", h.Sum(nil))
-}
-
-// GenerateUnsubscribeJWT generate unsubscribe JWT
-func GenerateUnsubscribeJWT(email string, templateId, taskId, GroupId int) (string, error) {
-	cfg := getConfig()
-	claims := UnsubscribeClaims{
-		Email:      email,
-		TemplateId: templateId,
-		TaskId:     taskId,
-		GroupId:    GroupId,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(cfg.expiry)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-		},
-	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString([]byte(cfg.secret))
-}
-
-// ParseUnsubscribeJWT 解析退订JWT
-func ParseUnsubscribeJWT(tokenString string) (*UnsubscribeClaims, error) {
-	if tokenString == "" {
-		return nil, errors.New("empty token string")
-	}
-
-	cfg := getConfig()
-
-	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-		// Validate signing method
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return []byte(cfg.secret), nil
-	})
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse JWT: %w", err)
-	}
-
-	if claims, ok := token.Claims.(jwt.MapClaims); ok && token.Valid {
-		result := &UnsubscribeClaims{}
-
-		// Extract email
-		if email, ok := claims["email"].(string); ok {
-			result.Email = email
-		} else {
-			return nil, errors.New("JWT missing email claim")
-		}
-
-		// Extract template ID
-		if templateID, ok := claims["template_id"].(float64); ok {
-			result.TemplateId = int(templateID)
-		}
-
-		// Extract task ID
-		if taskID, ok := claims["task_id"].(float64); ok {
-			result.TaskId = int(taskID)
-		}
-
-		// Extract expiration (optional)
-		if exp, ok := claims["exp"].(float64); ok {
-			// Check if token has expired
-			if time.Now().Unix() > int64(exp) {
-				return nil, errors.New("JWT has expired")
-			}
-			result.RegisteredClaims.ExpiresAt = jwt.NewNumericDate(time.Unix(int64(exp), 0))
-		}
-		// Extract group ID
-		if groupID, ok := claims["group_id"].(float64); ok {
-			result.GroupId = int(groupID)
-		} else {
-			return nil, errors.New("JWT missing or invalid group_id claim")
-		}
-
-		g.Log().Debug(context.Background(), "JWT parsed successfully: %+v", result)
-		return result, nil
-	}
-
-	return nil, errors.New("invalid token claims")
 }
 
 type SubscribeConfirmClaims struct {
 	Email      string `json:"email"`
 	GroupToken string `json:"group_token"`
+	Type       string `json:"typ"`
 	jwt.RegisteredClaims
 }
 
-func getSubscribeConfirmConfig() *jwtConfig {
-	once.Do(func() {
-		config = loadSubscribeConfirmConfig()
-	})
-	return config
+// jwtKey 是一类令牌的签名密钥，首次使用时从 core/data 下的密钥文件读取，不存在就随机生成。
+//
+// 以前的密钥是固定字符串加 config.yaml 里公开的 server.address、sessionIdName、serverAgent
+// 做 SHA256（bm_options 里存的也是它），任何人都能离线算出来伪造令牌；两类令牌还共用
+// 同一个 once/config，谁先调用谁决定两类令牌的密钥。现在每类令牌一个随机密钥文件、
+// 一个独立的 sync.Once，也不再读取 bm_options 里的旧值。
+type jwtKey struct {
+	name string
+	file func() string
+	once sync.Once
+	key  []byte
 }
 
-func loadSubscribeConfirmConfig() *jwtConfig {
-	ctx := gctx.New()
-	return &jwtConfig{
-		secret: getOrGenerateSubscribeConfirmSecret(ctx),
-		expiry: 30 * 24 * time.Hour,
-	}
+func newJWTKey(name string, file func() string) *jwtKey {
+	return &jwtKey{name: name, file: file}
 }
 
-func getOrGenerateSubscribeConfirmSecret(ctx context.Context) string {
-	val, err := g.DB().Model("bm_options").
-		Where("name", SUBSCRIBE_CONFIRM_JWT_SECRET).
-		Value("value")
-	if err == nil && val != nil && val.String() != "" {
-		return val.String()
-	}
-	newSecret := generateSecret(ctx)
-	_, err = g.DB().Model("bm_options").
-		Data(g.Map{
-			"name":  SUBSCRIBE_CONFIRM_JWT_SECRET,
-			"value": newSecret,
-		}).
-		Where("name", SUBSCRIBE_CONFIRM_JWT_SECRET).
-		WhereNull("value").
-		Insert()
-	if err != nil {
-		g.Log().Debug(ctx, "Failed to persist subscribe confirm JWT secret to database:", err)
-		val, err := g.DB().Model("bm_options").
-			Where("name", SUBSCRIBE_CONFIRM_JWT_SECRET).
-			Value("value")
-		if err == nil && val != nil && val.String() != "" {
-			return val.String()
+func (k *jwtKey) get() []byte {
+	k.once.Do(func() {
+		secret, err := public.LoadOrCreateSecretFile(k.file())
+		if err != nil {
+			// 落盘失败时退回进程内随机密钥：本次进程签发的令牌可用，至少不会变成可伪造
+			g.Log().Errorf(context.Background(), "load %s jwt secret failed, using ephemeral key: %v", k.name, err)
+			buf := make([]byte, 32)
+			_, _ = rand.Read(buf)
+			k.key = buf
+			return
 		}
-	} else {
-		g.Log().Info(ctx, "Generated and persisted new subscribe confirm JWT secret")
+		k.key = []byte(secret)
+	})
+
+	return k.key
+}
+
+// 密钥文件放在 core/data（宿主机 ./core-data）下，容器重建后不变，已发出的链接继续有效。
+var (
+	unsubscribeJWTKey = newJWTKey(TokenTypeUnsubscribe, func() string {
+		return public.AbsPath("../core/data/unsubscribe_jwt_secret")
+	})
+	subscribeConfirmJWTKey = newJWTKey(TokenTypeSubscribeConfirm, func() string {
+		return public.AbsPath("../core/data/subscribe_confirm_jwt_secret")
+	})
+)
+
+func newRegisteredClaims() jwt.RegisteredClaims {
+	now := time.Now()
+
+	return jwt.RegisteredClaims{
+		ExpiresAt: jwt.NewNumericDate(now.Add(tokenExpiry)),
+		IssuedAt:  jwt.NewNumericDate(now),
 	}
-	return newSecret
+}
+
+func signJWT(k *jwtKey, claims jwt.Claims) (string, error) {
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(k.get())
+}
+
+// parseJWT 只接受 HS256 签名、带 exp 且未过期的令牌，结果写入 claims。
+func parseJWT(k *jwtKey, tokenString string, claims jwt.Claims) error {
+	if tokenString == "" {
+		return errEmptyToken
+	}
+
+	if len(tokenString) > maxTokenLength {
+		return errTokenTooLong
+	}
+
+	_, err := jwt.ParseWithClaims(tokenString, claims,
+		func(*jwt.Token) (interface{}, error) {
+			return k.get(), nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to parse JWT: %w", err)
+	}
+
+	return nil
+}
+
+// GenerateUnsubscribeJWT generate unsubscribe JWT
+func GenerateUnsubscribeJWT(email string, templateId, taskId, groupId int) (string, error) {
+	return signJWT(unsubscribeJWTKey, UnsubscribeClaims{
+		Email:            email,
+		TemplateId:       templateId,
+		TaskId:           taskId,
+		GroupId:          groupId,
+		Type:             TokenTypeUnsubscribe,
+		RegisteredClaims: newRegisteredClaims(),
+	})
+}
+
+// ParseUnsubscribeJWT 解析退订JWT
+func ParseUnsubscribeJWT(tokenString string) (*UnsubscribeClaims, error) {
+	claims := &UnsubscribeClaims{}
+	if err := parseJWT(unsubscribeJWTKey, tokenString, claims); err != nil {
+		return nil, err
+	}
+
+	if claims.Type != TokenTypeUnsubscribe {
+		return nil, errWrongTokenType
+	}
+
+	if claims.Email == "" {
+		return nil, errMissingEmail
+	}
+
+	return claims, nil
 }
 
 func GenerateSubscribeConfirmJWT(email, groupToken string) (string, error) {
-	cfg := getSubscribeConfirmConfig()
-	claims := SubscribeConfirmClaims{
-		Email:      email,
-		GroupToken: groupToken,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(cfg.expiry)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-		},
-	}
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString([]byte(cfg.secret))
+	return signJWT(subscribeConfirmJWTKey, SubscribeConfirmClaims{
+		Email:            email,
+		GroupToken:       groupToken,
+		Type:             TokenTypeSubscribeConfirm,
+		RegisteredClaims: newRegisteredClaims(),
+	})
 }
 
 func ParseSubscribeConfirmJWT(tokenString string) (*SubscribeConfirmClaims, error) {
-	if tokenString == "" {
-		return nil, errors.New("empty token string")
+	claims := &SubscribeConfirmClaims{}
+	if err := parseJWT(subscribeConfirmJWTKey, tokenString, claims); err != nil {
+		return nil, err
 	}
-	cfg := getSubscribeConfirmConfig()
-	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return []byte(cfg.secret), nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse JWT: %w", err)
+
+	if claims.Type != TokenTypeSubscribeConfirm {
+		return nil, errWrongTokenType
 	}
-	if claims, ok := token.Claims.(jwt.MapClaims); ok && token.Valid {
-		result := &SubscribeConfirmClaims{}
-		if email, ok := claims["email"].(string); ok {
-			result.Email = email
-		} else {
-			return nil, errors.New("JWT missing email claim")
-		}
-		if groupToken, ok := claims["group_token"].(string); ok {
-			result.GroupToken = groupToken
-		} else {
-			return nil, errors.New("JWT missing group_token claim")
-		}
-		if exp, ok := claims["exp"].(float64); ok {
-			if time.Now().Unix() > int64(exp) {
-				return nil, errors.New("JWT has expired")
-			}
-			result.RegisteredClaims.ExpiresAt = jwt.NewNumericDate(time.Unix(int64(exp), 0))
-		}
-		return result, nil
+
+	if claims.Email == "" {
+		return nil, errMissingEmail
 	}
-	return nil, errors.New("invalid token claims")
+
+	if claims.GroupToken == "" {
+		return nil, errMissingGroup
+	}
+
+	return claims, nil
 }

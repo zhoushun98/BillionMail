@@ -18,10 +18,11 @@ type UnsubscribeRes struct {
 	api_v1.StandardRes
 }
 
+// GetUserGroupsReq 未登录可调用，所以必须带退订令牌，邮箱只取令牌里验签过的那个，不再接受 email 参数
 type GetUserGroupsReq struct {
 	g.Meta        `path:"/unsubscribe/user_group" method:"post" tags:"Unsubscribe" summary:"get user groups"`
 	Authorization string `json:"authorization" dc:"Authorization" in:"header"`
-	Email         string `json:"email" dc:"user email"`
+	Jwt           string `json:"jwt" v:"required" dc:"Unsubscribe JWT token; the email is taken from its verified claims"`
 }
 
 type GetUserGroupsRes struct {

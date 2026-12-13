@@ -1,6 +1,11 @@
 package batch_mail
 
 import (
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,11 +14,73 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestUnsubscribeJWT_RoundTrip tests JWT generation and parsing with a known secret.
-// Since getConfig() depends on DB, we directly construct tokens using jwt-go
-// to verify the parsing logic in ParseUnsubscribeJWT-compatible fashion.
+// useTempJWTKeys 让两类令牌的密钥文件落在临时目录，测试不碰 core/data。
+func useTempJWTKeys(t *testing.T) (unsubscribeFile, confirmFile string) {
+	t.Helper()
+
+	dir := t.TempDir()
+	unsubscribeFile = filepath.Join(dir, "unsubscribe_jwt_secret")
+	confirmFile = filepath.Join(dir, "subscribe_confirm_jwt_secret")
+
+	oldUnsubscribe, oldConfirm := unsubscribeJWTKey, subscribeConfirmJWTKey
+	unsubscribeJWTKey = newJWTKey(TokenTypeUnsubscribe, func() string { return unsubscribeFile })
+	subscribeConfirmJWTKey = newJWTKey(TokenTypeSubscribeConfirm, func() string { return confirmFile })
+	t.Cleanup(func() {
+		unsubscribeJWTKey, subscribeConfirmJWTKey = oldUnsubscribe, oldConfirm
+	})
+
+	return unsubscribeFile, confirmFile
+}
+
+// legacyDerivedSecret 复现旧版 generateSecret：固定字符串 + config.yaml 里公开的
+// server.address、sessionIdName、serverAgent 做 SHA256。线上 bm_options 里存的就是这个值。
+func legacyDerivedSecret() []byte {
+	h := sha256.New()
+	for _, c := range []string{"BILLION_MAIL_UNSUBSCRIBE", ":80", "billion_mail", "nginx"} {
+		h.Write([]byte(c))
+	}
+
+	return []byte(fmt.Sprintf("%x", h.Sum(nil)))
+}
+
+func signToken(t *testing.T, method jwt.SigningMethod, key interface{}, claims jwt.Claims) string {
+	t.Helper()
+
+	s, err := jwt.NewWithClaims(method, claims).SignedString(key)
+	require.NoError(t, err)
+
+	return s
+}
+
+func futureClaims() jwt.RegisteredClaims {
+	return jwt.RegisteredClaims{
+		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		IssuedAt:  jwt.NewNumericDate(time.Now()),
+	}
+}
+
+func unsubscribeClaimsFor(email string) UnsubscribeClaims {
+	return UnsubscribeClaims{
+		Email:            email,
+		TemplateId:       1,
+		TaskId:           2,
+		GroupId:          3,
+		Type:             TokenTypeUnsubscribe,
+		RegisteredClaims: futureClaims(),
+	}
+}
+
+func confirmClaimsFor(email, groupToken string) SubscribeConfirmClaims {
+	return SubscribeConfirmClaims{
+		Email:            email,
+		GroupToken:       groupToken,
+		Type:             TokenTypeSubscribeConfirm,
+		RegisteredClaims: futureClaims(),
+	}
+}
+
 func TestUnsubscribeJWT_RoundTrip(t *testing.T) {
-	secret := "test-secret-key-for-unit-tests"
+	useTempJWTKeys(t)
 
 	tests := []struct {
 		name       string
@@ -22,195 +89,203 @@ func TestUnsubscribeJWT_RoundTrip(t *testing.T) {
 		taskId     int
 		groupId    int
 	}{
-		{
-			name:       "basic email",
-			email:      "user@example.com",
-			templateId: 1,
-			taskId:     100,
-			groupId:    5,
-		},
-		{
-			name:       "special characters in email",
-			email:      "user+tag@sub.domain.com",
-			templateId: 999,
-			taskId:     0,
-			groupId:    0,
-		},
-		{
-			name:       "zero IDs",
-			email:      "test@test.com",
-			templateId: 0,
-			taskId:     0,
-			groupId:    0,
-		},
-		{
-			name:       "large IDs",
-			email:      "big@ids.org",
-			templateId: 999999,
-			taskId:     888888,
-			groupId:    777777,
-		},
+		{"basic email", "user@example.com", 1, 100, 5},
+		{"special characters in email", "user+tag@sub.domain.com", 999, 0, 0},
+		{"zero IDs", "test@test.com", 0, 0, 0},
+		{"large IDs", "big@ids.org", 999999, 888888, 777777},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Generate token manually (same logic as GenerateUnsubscribeJWT but with known secret)
-			claims := UnsubscribeClaims{
-				Email:      tt.email,
-				TemplateId: tt.templateId,
-				TaskId:     tt.taskId,
-				GroupId:    tt.groupId,
-				RegisteredClaims: jwt.RegisteredClaims{
-					ExpiresAt: jwt.NewNumericDate(time.Now().Add(30 * 24 * time.Hour)),
-					IssuedAt:  jwt.NewNumericDate(time.Now()),
-				},
-			}
-
-			token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-			tokenString, err := token.SignedString([]byte(secret))
+			token, err := GenerateUnsubscribeJWT(tt.email, tt.templateId, tt.taskId, tt.groupId)
 			require.NoError(t, err)
-			assert.NotEmpty(t, tokenString)
 
-			// Parse back
-			parsed, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-				return []byte(secret), nil
-			})
+			claims, err := ParseUnsubscribeJWT(token)
 			require.NoError(t, err)
-			assert.True(t, parsed.Valid)
-
-			mapClaims, ok := parsed.Claims.(jwt.MapClaims)
-			require.True(t, ok)
-			assert.Equal(t, tt.email, mapClaims["email"])
-			assert.Equal(t, float64(tt.templateId), mapClaims["template_id"])
-			assert.Equal(t, float64(tt.taskId), mapClaims["task_id"])
-			assert.Equal(t, float64(tt.groupId), mapClaims["group_id"])
+			assert.Equal(t, tt.email, claims.Email)
+			assert.Equal(t, tt.templateId, claims.TemplateId)
+			assert.Equal(t, tt.taskId, claims.TaskId)
+			assert.Equal(t, tt.groupId, claims.GroupId)
+			assert.Equal(t, TokenTypeUnsubscribe, claims.Type)
+			require.NotNil(t, claims.ExpiresAt)
+			assert.WithinDuration(t, time.Now().Add(30*24*time.Hour), claims.ExpiresAt.Time, time.Minute)
 		})
 	}
 }
 
-func TestUnsubscribeJWT_ExpiredToken(t *testing.T) {
-	secret := "test-secret-expired"
-	claims := UnsubscribeClaims{
-		Email:      "expired@example.com",
-		TemplateId: 1,
-		TaskId:     1,
-		GroupId:    1,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-1 * time.Hour)), // expired
-			IssuedAt:  jwt.NewNumericDate(time.Now().Add(-2 * time.Hour)),
-		},
-	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenString, err := token.SignedString([]byte(secret))
-	require.NoError(t, err)
-
-	_, err = jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-		return []byte(secret), nil
-	})
-	assert.Error(t, err, "expired token should fail parsing")
-}
-
-func TestUnsubscribeJWT_WrongSecret(t *testing.T) {
-	claims := UnsubscribeClaims{
-		Email:      "user@example.com",
-		TemplateId: 1,
-		TaskId:     1,
-		GroupId:    1,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-		},
-	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenString, err := token.SignedString([]byte("correct-secret"))
-	require.NoError(t, err)
-
-	_, err = jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-		return []byte("wrong-secret"), nil
-	})
-	assert.Error(t, err, "wrong secret should fail validation")
-}
-
 func TestSubscribeConfirmJWT_RoundTrip(t *testing.T) {
-	secret := "test-subscribe-secret"
+	useTempJWTKeys(t)
 
 	tests := []struct {
 		name       string
 		email      string
 		groupToken string
 	}{
-		{
-			name:       "basic",
-			email:      "subscriber@example.com",
-			groupToken: "abc123",
-		},
-		{
-			name:       "long group token",
-			email:      "sub@domain.org",
-			groupToken: "very-long-group-token-with-special-chars-123!@#",
-		},
-		{
-			name:       "empty group token",
-			email:      "empty@test.com",
-			groupToken: "",
-		},
+		{"basic", "subscriber@example.com", "abc123"},
+		{"long group token", "sub@domain.org", "very-long-group-token-with-special-chars-123!@#"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			claims := SubscribeConfirmClaims{
-				Email:      tt.email,
-				GroupToken: tt.groupToken,
-				RegisteredClaims: jwt.RegisteredClaims{
-					ExpiresAt: jwt.NewNumericDate(time.Now().Add(30 * 24 * time.Hour)),
-					IssuedAt:  jwt.NewNumericDate(time.Now()),
-				},
-			}
-
-			token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-			tokenString, err := token.SignedString([]byte(secret))
+			token, err := GenerateSubscribeConfirmJWT(tt.email, tt.groupToken)
 			require.NoError(t, err)
 
-			parsed, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-				return []byte(secret), nil
-			})
+			claims, err := ParseSubscribeConfirmJWT(token)
 			require.NoError(t, err)
-
-			mapClaims, ok := parsed.Claims.(jwt.MapClaims)
-			require.True(t, ok)
-			assert.Equal(t, tt.email, mapClaims["email"])
-			assert.Equal(t, tt.groupToken, mapClaims["group_token"])
+			assert.Equal(t, tt.email, claims.Email)
+			assert.Equal(t, tt.groupToken, claims.GroupToken)
+			assert.Equal(t, TokenTypeSubscribeConfirm, claims.Type)
 		})
 	}
 }
 
-func TestUnsubscribeClaims_SigningMethod(t *testing.T) {
-	secret := "test-signing-method"
-	claims := UnsubscribeClaims{
-		Email:      "user@test.com",
-		TemplateId: 1,
-		TaskId:     1,
-		GroupId:    1,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-		},
-	}
+// 用旧的可推算密钥签的令牌（类型、exp 都齐全）必须被拒：攻击者手里只有这个密钥。
+func TestJWT_RejectsLegacyDerivedSecret(t *testing.T) {
+	useTempJWTKeys(t)
+	legacy := legacyDerivedSecret()
 
-	// Sign with HS256
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenString, err := token.SignedString([]byte(secret))
+	forgedUnsubscribe := signToken(t, jwt.SigningMethodHS256, legacy, unsubscribeClaimsFor("victim@example.com"))
+	_, err := ParseUnsubscribeJWT(forgedUnsubscribe)
+	assert.Error(t, err)
+
+	forgedConfirm := signToken(t, jwt.SigningMethodHS256, legacy, confirmClaimsFor("victim@example.com", "abc123"))
+	_, err = ParseSubscribeConfirmJWT(forgedConfirm)
+	assert.Error(t, err)
+}
+
+// 密钥是随机生成并落盘的：与旧推算值无关、两类令牌各不相同、重启后（新实例读同一文件）不变。
+func TestJWT_SecretsAreRandomPersistedAndIndependent(t *testing.T) {
+	unsubscribeFile, confirmFile := useTempJWTKeys(t)
+
+	// 先用订阅确认令牌：以前两类共用一个 once，谁先调用谁决定密钥
+	confirmToken, err := GenerateSubscribeConfirmJWT("a@example.com", "abc123")
+	require.NoError(t, err)
+	unsubscribeToken, err := GenerateUnsubscribeJWT("a@example.com", 1, 2, 3)
 	require.NoError(t, err)
 
-	// Parse and validate signing method matches what ParseUnsubscribeJWT expects
-	parsed, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			t.Fatalf("unexpected signing method: %v", token.Header["alg"])
-		}
-		return []byte(secret), nil
-	})
+	unsubscribeSecret, err := os.ReadFile(unsubscribeFile)
 	require.NoError(t, err)
-	assert.True(t, parsed.Valid)
+	confirmSecret, err := os.ReadFile(confirmFile)
+	require.NoError(t, err)
+
+	assert.Equal(t, strings.TrimSpace(string(unsubscribeSecret)), string(unsubscribeJWTKey.get()))
+	assert.Equal(t, strings.TrimSpace(string(confirmSecret)), string(subscribeConfirmJWTKey.get()))
+	assert.NotEqual(t, unsubscribeJWTKey.get(), subscribeConfirmJWTKey.get())
+	assert.NotEqual(t, legacyDerivedSecret(), unsubscribeJWTKey.get())
+	assert.NotEqual(t, legacyDerivedSecret(), subscribeConfirmJWTKey.get())
+
+	info, err := os.Stat(unsubscribeFile)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+
+	// 模拟进程重启：新实例读同一文件，旧令牌仍然有效
+	unsubscribeJWTKey = newJWTKey(TokenTypeUnsubscribe, func() string { return unsubscribeFile })
+	subscribeConfirmJWTKey = newJWTKey(TokenTypeSubscribeConfirm, func() string { return confirmFile })
+
+	_, err = ParseUnsubscribeJWT(unsubscribeToken)
+	assert.NoError(t, err)
+	_, err = ParseSubscribeConfirmJWT(confirmToken)
+	assert.NoError(t, err)
+}
+
+func TestJWT_RequiresExpiration(t *testing.T) {
+	useTempJWTKeys(t)
+
+	noExpUnsubscribe := unsubscribeClaimsFor("user@example.com")
+	noExpUnsubscribe.ExpiresAt = nil
+	token := signToken(t, jwt.SigningMethodHS256, unsubscribeJWTKey.get(), noExpUnsubscribe)
+	_, err := ParseUnsubscribeJWT(token)
+	assert.Error(t, err)
+
+	noExpConfirm := confirmClaimsFor("user@example.com", "abc123")
+	noExpConfirm.ExpiresAt = nil
+	token = signToken(t, jwt.SigningMethodHS256, subscribeConfirmJWTKey.get(), noExpConfirm)
+	_, err = ParseSubscribeConfirmJWT(token)
+	assert.Error(t, err)
+}
+
+func TestJWT_RejectsExpired(t *testing.T) {
+	useTempJWTKeys(t)
+
+	expired := unsubscribeClaimsFor("user@example.com")
+	expired.ExpiresAt = jwt.NewNumericDate(time.Now().Add(-time.Hour))
+	token := signToken(t, jwt.SigningMethodHS256, unsubscribeJWTKey.get(), expired)
+
+	_, err := ParseUnsubscribeJWT(token)
+	assert.Error(t, err)
+}
+
+func TestJWT_RejectsWrongType(t *testing.T) {
+	useTempJWTKeys(t)
+
+	// 另一类令牌：密钥不同，类型也不同
+	confirmToken, err := GenerateSubscribeConfirmJWT("user@example.com", "abc123")
+	require.NoError(t, err)
+	_, err = ParseUnsubscribeJWT(confirmToken)
+	assert.Error(t, err)
+
+	unsubscribeToken, err := GenerateUnsubscribeJWT("user@example.com", 1, 2, 3)
+	require.NoError(t, err)
+	_, err = ParseSubscribeConfirmJWT(unsubscribeToken)
+	assert.Error(t, err)
+
+	// 即使用对了密钥，类型声明不符或缺失也要拒绝
+	wrongType := unsubscribeClaimsFor("user@example.com")
+	wrongType.Type = TokenTypeSubscribeConfirm
+	_, err = ParseUnsubscribeJWT(signToken(t, jwt.SigningMethodHS256, unsubscribeJWTKey.get(), wrongType))
+	assert.Error(t, err)
+
+	noType := unsubscribeClaimsFor("user@example.com")
+	noType.Type = ""
+	_, err = ParseUnsubscribeJWT(signToken(t, jwt.SigningMethodHS256, unsubscribeJWTKey.get(), noType))
+	assert.Error(t, err)
+
+	confirmWrongType := confirmClaimsFor("user@example.com", "abc123")
+	confirmWrongType.Type = TokenTypeUnsubscribe
+	_, err = ParseSubscribeConfirmJWT(signToken(t, jwt.SigningMethodHS256, subscribeConfirmJWTKey.get(), confirmWrongType))
+	assert.Error(t, err)
+}
+
+func TestJWT_OnlyAcceptsHS256(t *testing.T) {
+	useTempJWTKeys(t)
+
+	hs512 := signToken(t, jwt.SigningMethodHS512, unsubscribeJWTKey.get(), unsubscribeClaimsFor("user@example.com"))
+	_, err := ParseUnsubscribeJWT(hs512)
+	assert.Error(t, err)
+
+	none := signToken(t, jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, unsubscribeClaimsFor("user@example.com"))
+	_, err = ParseUnsubscribeJWT(none)
+	assert.Error(t, err)
+
+	noneConfirm := signToken(t, jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, confirmClaimsFor("user@example.com", "abc123"))
+	_, err = ParseSubscribeConfirmJWT(noneConfirm)
+	assert.Error(t, err)
+}
+
+func TestJWT_RejectsMissingEmail(t *testing.T) {
+	useTempJWTKeys(t)
+
+	_, err := ParseUnsubscribeJWT(signToken(t, jwt.SigningMethodHS256, unsubscribeJWTKey.get(), unsubscribeClaimsFor("")))
+	assert.Error(t, err)
+
+	_, err = ParseSubscribeConfirmJWT(signToken(t, jwt.SigningMethodHS256, subscribeConfirmJWTKey.get(), confirmClaimsFor("", "abc123")))
+	assert.Error(t, err)
+
+	_, err = ParseSubscribeConfirmJWT(signToken(t, jwt.SigningMethodHS256, subscribeConfirmJWTKey.get(), confirmClaimsFor("user@example.com", "")))
+	assert.Error(t, err)
+}
+
+func TestJWT_RejectsEmptyAndOversizedToken(t *testing.T) {
+	useTempJWTKeys(t)
+
+	_, err := ParseUnsubscribeJWT("")
+	assert.Error(t, err)
+	_, err = ParseSubscribeConfirmJWT("")
+	assert.Error(t, err)
+
+	huge := strings.Repeat("a", maxTokenLength+1)
+	_, err = ParseUnsubscribeJWT(huge)
+	assert.Error(t, err)
+	_, err = ParseSubscribeConfirmJWT(huge)
+	assert.Error(t, err)
 }

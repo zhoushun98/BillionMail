@@ -802,12 +802,9 @@ func (e *TaskExecutor) processRecipientBatch(ctx context.Context, task *entity.E
 			defer sendWg.Done()
 			// print task id
 			//g.Log().Debug(ctx, "current task id", task.Id, "sender-", task.Addresser, "recipient-", recipientBak.Recipient)
-			// personalize content
-			personalized, _ := e.personalizeEmail(ctx, emailContent, task, recipientBak)
-			//personalized := emailContent
-
-			// send email
-			result := e.sendEmail(ctx, task, recipientBak, personalized)
+			// sendEmail 内部渲染正文和主题。这里不能先渲染一遍再交给它：
+			// 第一遍插进来的联系人属性（可经公开订阅表单写入）会在第二遍被当成模板执行。
+			result := e.sendEmail(ctx, task, recipientBak, emailContent)
 
 			// use sendEmailMock (Don't use in production)
 			// result := e.sendEmailMock(ctx, task, recipientBak, personalized)

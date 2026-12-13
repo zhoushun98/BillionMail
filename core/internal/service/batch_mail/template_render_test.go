@@ -203,7 +203,8 @@ func TestCleanUndefinedVariables_ReplacementFormat(t *testing.T) {
 func TestNewTemplateEngine_NotNil(t *testing.T) {
 	engine := NewTemplateEngine()
 	assert.NotNil(t, engine)
-	assert.NotNil(t, engine.view)
+	assert.NotNil(t, engine.funcs)
+	assert.NotContains(t, engine.funcs, "include", "模板不能有读文件的函数")
 }
 
 func TestGetTemplateEngine_Singleton(t *testing.T) {

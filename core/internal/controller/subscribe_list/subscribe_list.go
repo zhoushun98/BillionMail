@@ -15,17 +15,29 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"github.com/gogf/gf/os/gtimer"
 	"github.com/gogf/gf/util/grand"
 	"github.com/gogf/gf/v2/errors/gerror"
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/os/gfile"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 )
+
+// confirmURLCallPattern 匹配模板里对 ConfirmURL 函数的调用，例如 {{ ConfirmURL . }}
+var confirmURLCallPattern = regexp.MustCompile(`\{\{-?\s*ConfirmURL\b`)
 
 func getGroupByToken(token string) (*entity.ContactGroup, error) {
 	var group entity.ContactGroup
+
+	// 还没打开过订阅设置的分组 token 是空串，空 token 不能命中它们
+	if strings.TrimSpace(token) == "" {
+		return &group, nil
+	}
+
 	err := g.DB().Model("bm_contact_groups").Where("token", token).Scan(&group)
 	if err != nil && err == sql.ErrNoRows {
 		err = nil
@@ -46,46 +58,48 @@ func getContactByEmailAndGroup(email string, groupId int) (*entity.Contact, erro
 	return &contact, err
 }
 
+// addOrUpdateContact 新联系人连同 attribs 一起插入；已有联系人只改确认状态（status），不动 active。
+// 公开提交证明不了是邮箱本人，不能用它覆盖已有联系人的 attribs（管理员导入或系统写入的数据）。
 func addOrUpdateContact(email string, groupId int, attribs map[string]string, status int) error {
-
-	// If exists, update; otherwise, insert
-	var contact entity.Contact
-	err := g.DB().Model("bm_contacts").
-		Where("email", email).
-		Where("group_id", groupId).
-		Scan(&contact)
-
-	if err != nil && err == sql.ErrNoRows {
-		err = nil
-	}
-
+	contact, err := getContactByEmailAndGroup(email, groupId)
 	if err != nil {
 		return err
 	}
 
-	if g.IsEmpty(contact) {
-		// Insert new contact
-		contact = entity.Contact{
+	if contact.Id == 0 {
+		_, err = g.DB().Model("bm_contacts").Data(entity.Contact{
 			Email:   email,
 			GroupId: groupId,
 			Status:  status,
 			Attribs: attribs,
-		}
-		_, err = g.DB().Model("bm_contacts").Data(contact).OmitEmpty().Insert()
-		if err != nil {
-			return err
-		}
-	}
+		}).OmitEmpty().Insert()
 
-	// Update existing contact
-	contact.Status = status
-	contact.Attribs = attribs
-	_, err = g.DB().Model("bm_contacts").Data(contact).Where("id", contact.Id).Update()
-	if err != nil {
 		return err
 	}
 
-	return nil
+	_, err = g.DB().Model("bm_contacts").Data(g.Map{"status": status}).Where("id", contact.Id).Update()
+
+	return err
+}
+
+// isConfirmedSubscriber 联系人已存在、在订且已确认
+func isConfirmedSubscriber(contact *entity.Contact) bool {
+	return contact.Id != 0 && contact.Active == 1 && contact.Status == 1
+}
+
+// needsConfirmation 公开提交是否必须走确认信流程：双重确认分组一律要；
+// 之前退订过（active=0）的联系人即使在单次确认分组也要本人点确认链接，确认后才恢复 active=1，
+// 否则任何人提交一次表单就能把已退订的人重新订阅回来。
+func needsConfirmation(group *entity.ContactGroup, contact *entity.Contact) bool {
+	return group.DoubleOptin == 1 || (contact.Id != 0 && contact.Active == 0)
+}
+
+// hasUnsubscribedBefore 该邮箱是否从这个分组退订过（联系人记录可能已被删除，退订记录还在）
+func hasUnsubscribedBefore(email string, groupId int) (bool, error) {
+	return g.DB().Model("unsubscribe_records").
+		Where("email", email).
+		Where("group_id", groupId).
+		Exist()
 }
 
 // Update contact status: confirm (0,1), subscribe = 1
@@ -158,36 +172,32 @@ func GetDefaultTemplate(emailType int) (html string, txt string) {
 }
 
 // Send email
-func SendMail(ctx context.Context, emailHtml, email, subject, confirmUrl string) error {
+// SendMail 发送订阅确认/欢迎/退订通知邮件。
+// links 里的 ConfirmURL、ResubscribeLink 由模板函数 {{ ConfirmURL . }} / {{ ResubscribeLink . }} 输出；
+// 以前是先 strings.ReplaceAll 拼进模板源码再渲染，链接里的外部数据会被当成模板执行。
+func SendMail(ctx context.Context, emailHtml, email, subject string, links map[string]string) error {
 	// 1. Load template
 	if emailHtml == "" {
 		return gerror.New(public.LangCtx(ctx, "The email template is empty"))
 	}
 
-	// If {{ ConfirmURL . }} variable exists, replace it with confirmation link
-	if strings.Contains(emailHtml, "{{ ConfirmURL . }}") {
-		if confirmUrl == "" {
-			return gerror.New(public.LangCtx(ctx, "The confirmation email requires a confirmation link"))
-		}
-		emailHtml = strings.ReplaceAll(emailHtml, "{{ ConfirmURL . }}", confirmUrl)
+	if confirmURLCallPattern.MatchString(emailHtml) && links["ConfirmURL"] == "" {
+		return gerror.New(public.LangCtx(ctx, "The confirmation email requires a confirmation link"))
 	}
 
 	// 2. Retrieve contact for variable replacement
 	var contact entity.Contact
 	_ = g.DB().Model("bm_contacts").Where("email", email).Scan(&contact)
 
-	// 3. Handle unsubscribe link
-	content := emailHtml
-
-	// 5. Render content and subject
+	// 3. Render content and subject
 	engine := batch_mail.GetTemplateEngine()
 
-	personalizedContent, err := engine.RenderEmailTemplate(ctx, content, &contact, nil, "")
+	personalizedContent, err := engine.RenderEmailTemplateWithLinks(ctx, emailHtml, &contact, links)
 	if err != nil {
 		return gerror.New(public.LangCtx(ctx, "Failed to render email content"))
 	}
 
-	personalizedSubject, err := engine.RenderEmailTemplate(ctx, subject, &contact, nil, "")
+	personalizedSubject, err := engine.RenderEmailTemplateWithLinks(ctx, subject, &contact, links)
 	if err != nil {
 		return gerror.New(public.LangCtx(ctx, "Failed to render email subject"))
 	}
@@ -221,6 +231,29 @@ func SendMail(ctx context.Context, emailHtml, email, subject, confirmUrl string)
 	}
 
 	return nil
+}
+
+// sendMailFunc 是 SendMailAsync 实际调用的发送函数，测试时替换
+var sendMailFunc = SendMail
+
+// SendMailAsync 延迟 500ms 在 gtimer 里发送订阅相关邮件，不阻塞当前请求。kind 只用于日志。
+// gtimer（gf v1）回调里的 panic 会让整个 core 进程退出，必须在回调里兜住；
+// 回调在请求结束后才执行，不能沿用请求的取消信号。
+func SendMailAsync(ctx context.Context, kind, emailHtml, email, subject string, links map[string]string) {
+	ctx = context.WithoutCancel(ctx)
+	send := sendMailFunc
+
+	gtimer.AddOnce(500*time.Millisecond, func() {
+		defer func() {
+			if p := recover(); p != nil {
+				g.Log().Errorf(ctx, "send %s email to %s panicked: %v", kind, email, p)
+			}
+		}()
+
+		if err := send(ctx, emailHtml, email, subject, links); err != nil {
+			g.Log().Errorf(ctx, "Failed to send %s email to %s: %v", kind, email, err)
+		}
+	})
 }
 
 // Generate token
