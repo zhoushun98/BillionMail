@@ -20,7 +20,7 @@ server:
   cookieMaxAge: "365d"
   cookiePath: "/"
   cookieDomain: ""
-  cookieSameSite: "Lax" # Options: Lax, Strict, None
+  cookieSameSite: "lax" # 必须小写：GoFrame 只认 lax/strict/none，写成 "Lax" 等于不设置 SameSite
   cookieSecure: true # Whether to use secure cookies, only effective when HTTPS is enabled
   cookieHttpOnly: true # Whether to enable HttpOnly, preventing JavaScript from accessing cookies
 
@@ -46,7 +46,7 @@ server:
   pprofPattern: "" # Effective when PProf is enabled, indicating the page access path of the PProf feature, valid for all domain names bound to the current Server.
 
   # Other Configuration
-  clientMaxBodySize: 810241024 # Client maximum Body upload limit size, affecting file upload size (Byte). Default is 8*1024*1024=8MB
+  clientMaxBodySize: 67108864 # 64MB。以前写成 810241024（约 773MB），未登录即可用超大请求体耗尽内存；webmail 上传上限是 10MB
   formParsingMemory: 1048576 # Buffer size (Byte) when parsing forms, generally does not need to be configured. Default is 1024*1024=1MB
   dumpRouterMap: false # Whether to print all route lists when the Server starts. Default is true
 

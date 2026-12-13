@@ -127,9 +127,16 @@ func TestIsConsoleEntryURI(t *testing.T) {
 	}{
 		{"/", true},
 		{"/index.html", true},
+		// 清理后等于入口的变体同样拦截：以前 /.、//index.html 等能绕过 SafePath 拿到控制台页面
+		{"/.", true},
+		{"//", true},
+		{"//index.html", true},
+		{"/./index.html", true},
+		{"/static/../index.html", true},
+		{"/static/..", true},
+		{"/index.html/", true},
 		// 形近路径不属于入口，照常走静态/兜底逻辑
 		{"/index.htm", false},
-		{"/index.html/", false},
 		{"/overview", false},
 		{"/roundcube/", false},
 		{"/static/index.html", false},

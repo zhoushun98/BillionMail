@@ -4,6 +4,7 @@ import (
 	"billionmail-core/internal/consts"
 	"billionmail-core/internal/service/public"
 	"os"
+	"path"
 	"strings"
 )
 
@@ -112,8 +113,15 @@ var consoleEntryURIs = map[string]struct{}{
 }
 
 // isConsoleEntryURI 判断 path 是否为控制台入口。
-func isConsoleEntryURI(path string) bool {
-	_, ok := consoleEntryURIs[path]
+// 先按 path.Clean 规整：/.、//index.html、/static/../index.html 都会被静态文件服务解析成入口页。
+func isConsoleEntryURI(p string) bool {
+	if p == "" {
+		return false
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	_, ok := consoleEntryURIs[path.Clean(p)]
 
 	return ok
 }

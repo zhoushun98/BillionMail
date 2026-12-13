@@ -406,7 +406,9 @@ var (
 			var rspamdProxy *httputil.ReverseProxy
 			rspamdProxyMutex := sync.Mutex{}
 			s.BindHandler("/rspamd/*any", func(r *ghttp.Request) {
-				if _, err := rbac2.JWT().ParseToken(r.Session.MustGet("SignedToken", "").String()); err != nil {
+				// 会注入 rspamd 控制器口令：必须是 admin 的有效 access token，改动型请求还必须同源（防 CSRF）
+				if !rbac2.IsConsoleAdminSessionToken(r.GetCtx(), r.Session.MustGet("SignedToken", "").String()) ||
+					!isSameOriginWrite(r.Request) {
 					r.Response.WriteHeader(403)
 					r.Response.Write([]byte("Access denied"))
 					return
@@ -518,6 +520,19 @@ var (
    <script src="https://cdn.jsdelivr.net/npm/openapi-ui-dist@latest/lib/openapi-ui.umd.js"></script>
  </body>
 </html>`)
+
+			// 必须在 Run 之前设置：入口统一清理 X-Url-Path、伪造的客户端 IP 头、非法会话 ID，见 newEntryHandler。
+			// core 前面有反向代理时，在 .env 里用 TRUSTED_PROXIES 列出代理的 IP/CIDR，才会采信 X-Forwarded-For。
+			trustedRaw, _ := public.DockerEnv("TRUSTED_PROXIES")
+			trustedProxies, err := parseTrustedProxies(trustedRaw)
+			if err != nil {
+				g.Log().Error(ctx, "TRUSTED_PROXIES 配置无效，按未配置处理：", err)
+				trustedProxies = nil
+			}
+			s.SetHandler(newEntryHandler(s.ServeHTTP, entryOptions{
+				trustedProxies: trustedProxies,
+				sessionIDName:  s.GetSessionIdName(),
+			}))
 
 			s.Run()
 

@@ -187,7 +187,7 @@ func (p *CodePool) GetCode() (id string, b64s string, err error) {
 
 		// Get a captcha from the pool
 		for captchaID, answer := range p.pool {
-			delete(p.pool, id) // Remove from pool
+			delete(p.pool, captchaID) // 以前误删了外层的 id（空串），池子永远不消耗
 			p.mutex.Unlock()
 
 			// Regenerate image data

@@ -226,6 +226,13 @@ func (s *JWTService) JWTAuthMiddleware(r *ghttp.Request) {
 		return
 	}
 
+	// refresh token（7 天有效）只能用来换新 access token，不能直接调接口
+	if !isAPIAccessSubject(claims) {
+		r.Response.WriteJson(resp)
+		r.Exit()
+		return
+	}
+
 	// 永不过期的 API Token 必须就是当前保存的那一枚，伪造的、已重新生成作废的一律拒绝
 	if claims.ApiToken && !IsCurrentApiToken(r.GetCtx(), tokenString) {
 		r.Response.WriteJson(resp)
