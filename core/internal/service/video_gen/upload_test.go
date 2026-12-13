@@ -2,8 +2,10 @@ package video_gen
 
 import (
 	"context"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -167,14 +169,14 @@ func TestDetectContentType(t *testing.T) {
 		{"audio.wav", "audio/wav"},
 		{"audio.mp3", "audio/mpeg"},
 		{"unknown.xyz", "application/octet-stream"},
-		{"VIDEO.MP4", "video/mp4"},        // case insensitive
-		{"Image.PNG", "image/png"},         // case insensitive
-		{"file.JPEG", "image/jpeg"},        // case insensitive
+		{"VIDEO.MP4", "video/mp4"},  // case insensitive
+		{"Image.PNG", "image/png"},  // case insensitive
+		{"file.JPEG", "image/jpeg"}, // case insensitive
 		{"no_extension", "application/octet-stream"},
-		{"", "application/octet-stream"},   // empty filename
-		{".mp4", "video/mp4"},             // only extension
-		{"path/to/video.mp4", "video/mp4"}, // with path
-		{"file.tar.gz", "application/octet-stream"}, // compound extension
+		{"", "application/octet-stream"},             // empty filename
+		{".mp4", "video/mp4"},                        // only extension
+		{"path/to/video.mp4", "video/mp4"},           // with path
+		{"file.tar.gz", "application/octet-stream"},  // compound extension
 		{"file.mp4.bak", "application/octet-stream"}, // non-media final ext
 	}
 	for _, tt := range tests {
@@ -193,61 +195,29 @@ func TestBuildLandingPageURL(t *testing.T) {
 		videoURL     string
 		thumbnailURL string
 		contactName  string
-		want         string
+		wantBase     string
 	}{
-		{
-			"standard",
-			"https://douro-digital-agency.vercel.app/book-a-call",
-			"https://cdn.example.com/video.mp4",
-			"https://cdn.example.com/thumb.png",
-			"John",
-			"https://douro-digital-agency.vercel.app/book-a-call?video=https://cdn.example.com/video.mp4&thumb=https://cdn.example.com/thumb.png&name=John",
-		},
-		{
-			"trailing slash",
-			"https://example.com/page/",
-			"https://cdn.example.com/v.mp4",
-			"https://cdn.example.com/t.png",
-			"Jane",
-			"https://example.com/page?video=https://cdn.example.com/v.mp4&thumb=https://cdn.example.com/t.png&name=Jane",
-		},
-		{
-			"empty name",
-			"https://example.com",
-			"https://cdn.example.com/v.mp4",
-			"https://cdn.example.com/t.png",
-			"",
-			"https://example.com?video=https://cdn.example.com/v.mp4&thumb=https://cdn.example.com/t.png&name=",
-		},
-		{
-			"all empty",
-			"",
-			"",
-			"",
-			"",
-			"/landing/video?video=&thumb=&name=",
-		},
-		{
-			"name with spaces",
-			"https://example.com",
-			"https://cdn.example.com/v.mp4",
-			"https://cdn.example.com/t.png",
-			"John Doe",
-			"https://example.com?video=https://cdn.example.com/v.mp4&thumb=https://cdn.example.com/t.png&name=John Doe",
-		},
-		{
-			"name with special chars",
-			"https://example.com",
-			"https://cdn.example.com/v.mp4",
-			"https://cdn.example.com/t.png",
-			"José García",
-			"https://example.com?video=https://cdn.example.com/v.mp4&thumb=https://cdn.example.com/t.png&name=José García",
-		},
+		{"standard", "https://douro-digital-agency.vercel.app/book-a-call", "https://cdn.example.com/video.mp4", "https://cdn.example.com/thumb.png", "John", "https://douro-digital-agency.vercel.app/book-a-call"},
+		{"trailing slash", "https://example.com/page/", "https://cdn.example.com/v.mp4", "https://cdn.example.com/t.png", "Jane", "https://example.com/page"},
+		{"empty name", "https://example.com", "https://cdn.example.com/v.mp4", "https://cdn.example.com/t.png", "", "https://example.com"},
+		{"all empty", "", "", "", "", "/landing/video"},
+		{"name with spaces", "https://example.com", "https://cdn.example.com/v.mp4", "https://cdn.example.com/t.png", "John Doe", "https://example.com"},
+		{"name with special chars", "https://example.com", "https://cdn.example.com/v.mp4", "https://cdn.example.com/t.png", "José García", "https://example.com"},
+		// 参数以前不做 URL 编码：名字里带 &cta=... 就能往落地页注入参数
+		{"injection attempt", "https://example.com", "https://cdn.example.com/v.mp4?a=1&b=2", "https://cdn.example.com/t.png", "x&cta=https://evil.example#frag", "https://example.com"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := BuildLandingPageURL(tt.baseURL, tt.videoURL, tt.thumbnailURL, tt.contactName)
-			assert.Equal(t, tt.want, got)
+			u, err := url.Parse(got)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantBase, strings.SplitN(got, "?", 2)[0])
+			q := u.Query()
+			assert.Equal(t, tt.videoURL, q.Get("video"))
+			assert.Equal(t, tt.thumbnailURL, q.Get("thumb"))
+			assert.Equal(t, tt.contactName, q.Get("name"))
+			assert.Empty(t, q.Get("cta"), "参数不能被注入")
+			assert.Empty(t, u.Fragment)
 		})
 	}
 }

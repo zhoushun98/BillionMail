@@ -3,6 +3,7 @@ package video_gen
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -149,6 +150,14 @@ func BuildLandingPageURL(baseURL, videoURL, thumbnailURL, contactName string) st
 	if base == "" {
 		base = "/landing/video"
 	}
-	return fmt.Sprintf("%s?video=%s&thumb=%s&name=%s",
-		base, videoURL, thumbnailURL, contactName)
+	// 参数必须编码：以前直接拼接，名字里带 &cta=... 就能往落地页注入参数，空格和非 ASCII 字符还会生成坏链接
+	q := url.Values{}
+	q.Set("video", videoURL)
+	q.Set("thumb", thumbnailURL)
+	q.Set("name", contactName)
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+	}
+	return base + sep + q.Encode()
 }

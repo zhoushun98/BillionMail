@@ -2,12 +2,16 @@ package askai
 
 import (
 	"billionmail-core/internal/service/public"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime/debug"
 	"strings"
 
+	"github.com/gogf/gf/v2/frame/g"
 	"github.com/google/uuid"
 )
 
@@ -99,9 +103,10 @@ type ImageInfo struct {
 // It returns a ProjectConfig struct or an error if the file does not exist or cannot be read.
 func ReadProjectConfig(Domain string) (ProjectConfig, error) {
 
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/project.json", Domain)
-	// Here you would implement the logic to read the project configuration from the file.
-	// For now, we will just return a placeholder string.
+	filename, err := projectPath(Domain, "project.json")
+	if err != nil {
+		return ProjectConfig{}, err
+	}
 	if !public.FileExists(filename) {
 		return ProjectConfig{}, fmt.Errorf("project configuration file does not exist: %s", filename)
 	}
@@ -123,18 +128,21 @@ func ReadProjectConfig(Domain string) (ProjectConfig, error) {
 // If the file cannot be written, it returns an error.
 // If the directory does not exist, it creates it with appropriate permissions.
 func SaveProjectConfig(Domain string, config ProjectConfig) error {
-	projectConfigPath := fmt.Sprintf("%s/%s", PRODUCT_CONFIG_PATH, Domain)
-	if !public.FileExists(projectConfigPath) {
-		os.MkdirAll(projectConfigPath, os.ModePerm)
+	projectConfigPath, err := projectPath(Domain)
+	if err != nil {
+		return err
 	}
-	filename := fmt.Sprintf("%s/project.json", projectConfigPath)
+	if err := os.MkdirAll(projectConfigPath, dirPerm); err != nil {
+		return fmt.Errorf("error creating project configuration directory: %v", err)
+	}
+	filename := filepath.Join(projectConfigPath, "project.json")
 
 	configStr, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return fmt.Errorf("error marshalling project configuration: %v", err)
 	}
 	config.UpdateTime = public.GetNowTime() // Update the time before saving
-	err = os.WriteFile(filename, configStr, os.ModePerm)
+	err = writeFileMode(filename, configStr, filePerm)
 	if err != nil {
 		return fmt.Errorf("error writing project configuration file: %v", err)
 	}
@@ -144,6 +152,9 @@ func SaveProjectConfig(Domain string, config ProjectConfig) error {
 // Create initializes a new project configuration with the provided domain and URLs.
 // It sets default values for other fields and saves the configuration to a file.
 func Create(Domain string, urls []string) error {
+	if err := validateDomain(Domain); err != nil {
+		return err
+	}
 	urlsCount := len(urls)
 	if urls == nil || urlsCount == 0 {
 		urls = append(urls, "http://"+Domain) // Default URL if none provided
@@ -287,7 +298,10 @@ func ModifyBaseInfo(Domain string, projectName, description, industry, primaryLo
 // ReadKnowledgeBase reads a specific knowledge base from a JSON file based on the provided domain and knowledge ID.
 // It returns a KnowledgeInfo struct or an error if the file does not exist or cannot be
 func ReadKnowledgeBase(Domain string, Kid string) (KnowledgeInfo, error) {
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/knowledge/%s.json", Domain, Kid)
+	filename, err := knowledgeFilePath(Domain, Kid)
+	if err != nil {
+		return KnowledgeInfo{}, err
+	}
 	if !public.FileExists(filename) {
 		return KnowledgeInfo{}, fmt.Errorf("knowledge base file does not exist: %s", filename)
 	}
@@ -307,18 +321,20 @@ func ReadKnowledgeBase(Domain string, Kid string) (KnowledgeInfo, error) {
 // SaveKnowledgeBase saves the provided KnowledgeInfo to a JSON file based on the domain and knowledge ID.
 // It creates the directory if it does not exist and writes the knowledge information to a JSON file
 func SaveKnowledgeBase(Domain string, knowledge KnowledgeInfo) error {
-	knowledgePath := fmt.Sprintf("%s/%s/knowledge", PRODUCT_CONFIG_PATH, Domain)
-	if !public.FileExists(knowledgePath) {
-		os.MkdirAll(knowledgePath, os.ModePerm)
+	filename, err := knowledgeFilePath(Domain, knowledge.Kid)
+	if err != nil {
+		return err
 	}
-	filename := fmt.Sprintf("%s/%s.json", knowledgePath, knowledge.Kid)
+	if err := os.MkdirAll(filepath.Dir(filename), dirPerm); err != nil {
+		return fmt.Errorf("error creating knowledge base directory: %v", err)
+	}
 
 	configStr, err := json.MarshalIndent(knowledge, "", "  ")
 	if err != nil {
 		return fmt.Errorf("error marshalling knowledge base: %v", err)
 	}
 
-	err = os.WriteFile(filename, configStr, os.ModePerm)
+	err = writeFileMode(filename, configStr, filePerm)
 	if err != nil {
 		return fmt.Errorf("error writing knowledge base file: %v", err)
 	}
@@ -329,9 +345,12 @@ func SaveKnowledgeBase(Domain string, knowledge KnowledgeInfo) error {
 // It reads the knowledge base directory, iterates through the files, and returns a slice of KnowledgeInfo structs.
 // If the directory does not exist or cannot be read, it returns an error.
 func GetKnowledgeBaseList(Domain string) ([]KnowledgeInfo, error) {
-	knowledgePath := fmt.Sprintf("%s/%s/knowledge", PRODUCT_CONFIG_PATH, Domain)
+	knowledgePath, err := projectPath(Domain, "knowledge")
+	if err != nil {
+		return nil, err
+	}
 	if !public.FileExists(knowledgePath) {
-		os.MkdirAll(knowledgePath, os.ModePerm)
+		os.MkdirAll(knowledgePath, dirPerm)
 		// If the knowledge base directory does not exist, create it
 	}
 
@@ -403,11 +422,14 @@ func ModifyKnowledgeBaseFile(Domain string, Kid string, Title string, Content st
 // RemoveKnowledgeBaseFile removes a knowledge base file based on the provided domain and knowledge ID.
 // It constructs the file path, checks if the file exists, and removes it.
 func RemoveKnowledgeBaseFile(Domain string, Kid string) error {
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/knowledge/%s.json", Domain, Kid)
+	filename, err := knowledgeFilePath(Domain, Kid)
+	if err != nil {
+		return err
+	}
 	if !public.FileExists(filename) {
 		return fmt.Errorf("knowledge base file does not exist: %s", filename)
 	}
-	err := os.Remove(filename)
+	err = os.Remove(filename)
 	if err != nil {
 		return fmt.Errorf("error removing knowledge base file: %v", err)
 	}
@@ -417,7 +439,10 @@ func RemoveKnowledgeBaseFile(Domain string, Kid string) error {
 // ReadCompanyProfile reads the company profile from a JSON file based on the provided domain.
 // It returns a CompanyProfile struct or an error if the file does not exist or cannot be read.
 func ReadCompanyProfile(Domain string) (CompanyProfile, error) {
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/company_profile.json", Domain)
+	filename, err := projectPath(Domain, "company_profile.json")
+	if err != nil {
+		return CompanyProfile{}, err
+	}
 	if !public.FileExists(filename) {
 		companyProfileDefault := CompanyProfile{
 			LegalCompanyName: "",
@@ -437,7 +462,7 @@ func ReadCompanyProfile(Domain string) (CompanyProfile, error) {
 		if err != nil {
 			return CompanyProfile{}, fmt.Errorf("error marshalling company profile: %v", err)
 		}
-		err = os.WriteFile(filename, companyProfileJson, 0644)
+		err = writeFileMode(filename, companyProfileJson, filePerm)
 		if err != nil {
 			return CompanyProfile{}, fmt.Errorf("error creating company profile file: %v", err)
 		}
@@ -458,12 +483,15 @@ func ReadCompanyProfile(Domain string) (CompanyProfile, error) {
 // SaveCompanyProfile saves the provided CompanyProfile to a JSON file based on the domain.
 // It creates the directory if it does not exist and writes the profile information to company_profile.json
 func SaveCompanyProfile(Domain string, profile CompanyProfile) error {
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/company_profile.json", Domain)
+	filename, err := projectPath(Domain, "company_profile.json")
+	if err != nil {
+		return err
+	}
 	data, err := json.Marshal(profile)
 	if err != nil {
 		return fmt.Errorf("error marshalling company profile: %v", err)
 	}
-	err = os.WriteFile(filename, data, 0644)
+	err = writeFileMode(filename, data, filePerm)
 	if err != nil {
 		return fmt.Errorf("error saving company profile file: %v", err)
 	}
@@ -520,7 +548,10 @@ func ModifyCompanyProfile(Domain string, legalCompanyName, webSite, companyProfi
 
 // GetStyleConfig retrieves the style configuration for a given domain from a JSON file.
 func GetStyleConfig(Domain string) (StyleConfig, error) {
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/style_config.json", Domain)
+	filename, err := projectPath(Domain, "style_config.json")
+	if err != nil {
+		return StyleConfig{}, err
+	}
 	if !public.FileExists(filename) {
 		styleConfigDefault := StyleConfig{
 			AccentColor:         "#007bff",           // Default accent color
@@ -540,7 +571,7 @@ func GetStyleConfig(Domain string) (StyleConfig, error) {
 		if err != nil {
 			return StyleConfig{}, fmt.Errorf("error marshalling style config: %v", err)
 		}
-		err = os.WriteFile(filename, styleConfigJson, 0644)
+		err = writeFileMode(filename, styleConfigJson, filePerm)
 		if err != nil {
 			return StyleConfig{}, fmt.Errorf("error saving style config file: %v", err)
 		}
@@ -560,12 +591,15 @@ func GetStyleConfig(Domain string) (StyleConfig, error) {
 }
 
 func SaveStyleConfig(Domain string, config StyleConfig) error {
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/style_config.json", Domain)
+	filename, err := projectPath(Domain, "style_config.json")
+	if err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return fmt.Errorf("error marshalling style config: %v", err)
 	}
-	err = os.WriteFile(filename, data, 0644)
+	err = writeFileMode(filename, data, filePerm)
 	if err != nil {
 		return fmt.Errorf("error saving style config file: %v", err)
 	}
@@ -598,7 +632,10 @@ func ModifyStyleConfig(Domain string, AccentColor string, TextColor string, Page
 // It reads the site map file and returns a slice of SiteMap structs.
 // If the file does not exist or cannot be read, it returns an error.
 func GetSiteMap(Domain string) ([]SiteMap, error) {
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/sitemap.json", Domain)
+	filename, err := projectPath(Domain, "sitemap.json")
+	if err != nil {
+		return nil, err
+	}
 	if !public.FileExists(filename) {
 		// If the site map file does not exist, return an empty slice
 		// This allows the system to handle cases where the site map has not been set up
@@ -609,7 +646,7 @@ func GetSiteMap(Domain string) ([]SiteMap, error) {
 		if err != nil {
 			return nil, fmt.Errorf("error marshalling empty site map: %v", err)
 		}
-		err = os.WriteFile(filename, emptySiteMapJson, 0644)
+		err = writeFileMode(filename, emptySiteMapJson, filePerm)
 		if err != nil {
 			return nil, fmt.Errorf("error saving empty site map file: %v", err)
 		}
@@ -629,12 +666,15 @@ func GetSiteMap(Domain string) ([]SiteMap, error) {
 }
 
 func SaveSiteMap(Domain string, siteMap []SiteMap) error {
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/sitemap.json", Domain)
+	filename, err := projectPath(Domain, "sitemap.json")
+	if err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(siteMap, "", "  ")
 	if err != nil {
 		return fmt.Errorf("error marshalling site map: %v", err)
 	}
-	err = os.WriteFile(filename, data, 0644)
+	err = writeFileMode(filename, data, filePerm)
 	if err != nil {
 		return fmt.Errorf("error saving site map file: %v", err)
 	}
@@ -657,12 +697,15 @@ func AddSiteMapNode(Domain string, Title string, UriPath string) error {
 	}
 	siteMap = append(siteMap, newNode)
 
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/sitemap.json", Domain)
+	filename, err := projectPath(Domain, "sitemap.json")
+	if err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(siteMap, "", "  ")
 	if err != nil {
 		return fmt.Errorf("error marshalling site map: %v", err)
 	}
-	err = os.WriteFile(filename, data, 0644)
+	err = writeFileMode(filename, data, filePerm)
 	if err != nil {
 		return fmt.Errorf("error saving site map file: %v", err)
 	}
@@ -685,12 +728,15 @@ func RemoveSiteMapNode(Domain string, UriPath string) error {
 		}
 	}
 
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/sitemap.json", Domain)
+	filename, err := projectPath(Domain, "sitemap.json")
+	if err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(updatedSiteMap, "", "  ")
 	if err != nil {
 		return fmt.Errorf("error marshalling site map: %v", err)
 	}
-	err = os.WriteFile(filename, data, 0644)
+	err = writeFileMode(filename, data, filePerm)
 	if err != nil {
 		return fmt.Errorf("error saving site map file: %v", err)
 	}
@@ -701,7 +747,10 @@ func RemoveSiteMapNode(Domain string, UriPath string) error {
 // It reads the footer configuration file and returns a FooterConfig struct.
 // If the file does not exist or cannot be read, it returns an error.
 func GetFooter(Domain string) (FooterConfig, error) {
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/footer_config.json", Domain)
+	filename, err := projectPath(Domain, "footer_config.json")
+	if err != nil {
+		return FooterConfig{}, err
+	}
 	if !public.FileExists(filename) {
 		// If the footer config file does not exist, return a default footer config
 		// This allows the system to handle cases where the footer configuration has not been set up
@@ -717,7 +766,7 @@ func GetFooter(Domain string) (FooterConfig, error) {
 		if err != nil {
 			return FooterConfig{}, fmt.Errorf("error marshalling default footer config: %v", err)
 		}
-		err = os.WriteFile(filename, defaultFooterJson, 0644)
+		err = writeFileMode(filename, defaultFooterJson, filePerm)
 		if err != nil {
 			return FooterConfig{}, fmt.Errorf("error saving default footer config file: %v", err)
 		}
@@ -758,12 +807,15 @@ func ModifyFooter(Domain string, CopyrightText, Disclaimer string, Text string) 
 	}
 
 	config.UpdateTime = public.GetNowTime()
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/footer_config.json", Domain)
+	filename, err := projectPath(Domain, "footer_config.json")
+	if err != nil {
+		return err
+	}
 	data, err := json.Marshal(config)
 	if err != nil {
 		return fmt.Errorf("error marshalling footer config: %v", err)
 	}
-	err = os.WriteFile(filename, data, 0644)
+	err = writeFileMode(filename, data, filePerm)
 	if err != nil {
 		return fmt.Errorf("error saving footer config file: %v", err)
 	}
@@ -774,7 +826,10 @@ func ModifyFooter(Domain string, CopyrightText, Disclaimer string, Text string) 
 // It reads the prompt configuration file and returns a PromptConfig struct.
 // If the file does not exist or cannot be read, it returns an error.
 func GetPrompt(Domain string) (PromptConfig, error) {
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/prompt_config.json", Domain)
+	filename, err := projectPath(Domain, "prompt_config.json")
+	if err != nil {
+		return PromptConfig{}, err
+	}
 	if !public.FileExists(filename) {
 		// If the prompt config file does not exist, return a default prompt config
 		// This allows the system to handle cases where the prompt configuration has not been set up
@@ -790,7 +845,7 @@ func GetPrompt(Domain string) (PromptConfig, error) {
 		if err != nil {
 			return PromptConfig{}, fmt.Errorf("error marshalling default prompt config: %v", err)
 		}
-		err = os.WriteFile(filename, defaultPromptJson, 0644)
+		err = writeFileMode(filename, defaultPromptJson, filePerm)
 		if err != nil {
 			return PromptConfig{}, fmt.Errorf("error saving default prompt config file: %v", err)
 		}
@@ -824,12 +879,15 @@ func ModifyPrompt(Domain string, Prompt string) error {
 	}
 
 	config.UpdateTime = public.GetNowTime()
-	filename := fmt.Sprintf(PRODUCT_CONFIG_PATH+"/%s/prompt_config.json", Domain)
+	filename, err := projectPath(Domain, "prompt_config.json")
+	if err != nil {
+		return err
+	}
 	data, err := json.Marshal(config)
 	if err != nil {
 		return fmt.Errorf("error marshalling prompt config: %v", err)
 	}
-	err = os.WriteFile(filename, data, 0644)
+	err = writeFileMode(filename, data, filePerm)
 	if err != nil {
 		return fmt.Errorf("error saving prompt config file: %v", err)
 	}
@@ -887,15 +945,18 @@ type BotStyle struct {
 }
 
 func SaveImagesConfig(Domain string, images []ImageInfo) error {
-	imagesPath := fmt.Sprintf("%s/%s/images.json", PRODUCT_CONFIG_PATH, Domain)
-	if !public.FileExists(PRODUCT_CONFIG_PATH + "/" + Domain) {
-		os.MkdirAll(PRODUCT_CONFIG_PATH+"/"+Domain, os.ModePerm)
+	imagesPath, err := projectPath(Domain, "images.json")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(imagesPath), dirPerm); err != nil {
+		return fmt.Errorf("error creating images directory: %v", err)
 	}
 	data, err := json.MarshalIndent(images, "", "  ")
 	if err != nil {
 		return fmt.Errorf("error marshalling images: %v", err)
 	}
-	err = os.WriteFile(imagesPath, data, 0644)
+	err = writeFileMode(imagesPath, data, filePerm)
 	if err != nil {
 		return fmt.Errorf("error saving images file: %v", err)
 	}
@@ -903,9 +964,12 @@ func SaveImagesConfig(Domain string, images []ImageInfo) error {
 }
 
 func ReadImagesConfig(Domain string) ([]ImageInfo, error) {
-	imagesPath := fmt.Sprintf("%s/%s/images.json", PRODUCT_CONFIG_PATH, Domain)
+	imagesPath, err := projectPath(Domain, "images.json")
+	if err != nil {
+		return []ImageInfo{}, err
+	}
 	if !public.FileExists(imagesPath) {
-		os.WriteFile(imagesPath, []byte("[]"), 0644)
+		writeFileMode(imagesPath, []byte("[]"), filePerm)
 	}
 	data, err := os.ReadFile(imagesPath)
 	if err != nil {
@@ -930,6 +994,10 @@ type UploadImageResponse struct {
 
 // UploadImage(req.Domain, req.Image, req.Filename, req.AltText, req.ImageTag)
 func UploadImage(Domain string, Image string, Filename string, AltText string, ImageTag string) (string, error) {
+	// 先校验再上传，避免 domain 非法时白白把图片传到 CDN
+	if err := validateDomain(Domain); err != nil {
+		return "", err
+	}
 	imageInfo := ImageInfo{
 		ImageId:    GetUUID(),
 		ImageUrl:   "",
@@ -1143,22 +1211,36 @@ func AppendProjectConfig(domain string, config ProjectConfig, Data BotData) {
 	SaveProjectConfig(domain, config)
 }
 
+// urlTipsFile 返回 PRODUCT_CONFIG_PATH/<domain>/tips/<urlMd5>，urlMd5 必须是 md5 十六进制串。
+func urlTipsFile(domain string, urlMd5 string) (string, error) {
+	if !md5HexPattern.MatchString(urlMd5) {
+		return "", errUnsafePath
+	}
+	return projectPath(domain, "tips", urlMd5)
+}
+
 func GetUrlIsRequest(domain string, urlMd5 string) bool {
-	tipsPath := fmt.Sprintf("%s/%s/tips", PRODUCT_CONFIG_PATH, domain)
+	tipsFile, err := urlTipsFile(domain, urlMd5)
+	if err != nil {
+		return false
+	}
+	tipsPath := filepath.Dir(tipsFile)
 	if !public.FileExists(tipsPath) {
-		os.MkdirAll(tipsPath, 0755)
+		os.MkdirAll(tipsPath, dirPerm)
 	}
 
-	tipsFile := fmt.Sprintf("%s/%s", tipsPath, urlMd5)
 	return public.FileExists(tipsFile)
 }
 
 func SetUrlIsRequest(domain string, urlMd5 string) {
-	tipsPath := fmt.Sprintf("%s/%s/tips", PRODUCT_CONFIG_PATH, domain)
-	if !public.FileExists(tipsPath) {
-		os.MkdirAll(tipsPath, 0755)
+	tipsFile, err := urlTipsFile(domain, urlMd5)
+	if err != nil {
+		return
 	}
-	tipsFile := fmt.Sprintf("%s/%s", tipsPath, urlMd5)
+	tipsPath := filepath.Dir(tipsFile)
+	if !public.FileExists(tipsPath) {
+		os.MkdirAll(tipsPath, dirPerm)
+	}
 	os.WriteFile(tipsFile, []byte(public.GetNowTimeStr()), 0600)
 }
 
@@ -1183,7 +1265,23 @@ func RequestUrl(domain, toUrl string) (BotResponse, error) {
 	return result, nil
 }
 
+// projectLockKey 定时任务按项目加锁用的缓存键。public 的缓存是进程内全局共享的，
+// 必须加命名空间，否则 domain 会与其他模块的键（如 language、ACCOUNT_ROLES_<id>）冲突。
+func projectLockKey(domain string) string {
+	return "askai:project_lock:" + domain
+}
+
+// recoverTimerPanic 供定时任务回调入口 defer 使用：gtimer(v1) 会把回调里的 panic 重新抛出，导致 core 进程退出。
+func recoverTimerPanic(name string) {
+	if r := recover(); r != nil {
+		g.Log().Errorf(context.Background(), "askai timer %s panic: %v\n%s", name, r, debug.Stack())
+	}
+}
+
+// AutoGetProjectInfo 由定时任务每 5 秒调用一次。
 func AutoGetProjectInfo() {
+	defer recoverTimerPanic("AutoGetProjectInfo")
+
 	if err := os.MkdirAll(PRODUCT_CONFIG_PATH, 0755); err != nil {
 		fmt.Println("Error creating project config directory:", err)
 		return
@@ -1200,7 +1298,10 @@ func AutoGetProjectInfo() {
 		}
 
 		domain := dir.Name()
-		projectConfigFile := fmt.Sprintf("%s/%s/project.json", PRODUCT_CONFIG_PATH, domain)
+		projectConfigFile, err := projectPath(domain, "project.json")
+		if err != nil {
+			continue // 目录名不是合法域名（旧版本未校验时建立的），跳过
+		}
 		if !public.FileExists(projectConfigFile) {
 			continue // Skip if project.json does not exist for this domain
 		}
@@ -1221,11 +1322,11 @@ func AutoGetProjectInfo() {
 
 		// Check if the project is already being processed
 		// Use a cache to prevent multiple concurrent updates for the same domain
-		isLock := public.GetCache(domain)
-		if isLock != nil && isLock.(bool) {
+		lockKey := projectLockKey(domain)
+		if locked, ok := public.GetCache(lockKey).(bool); ok && locked {
 			continue
 		}
-		public.SetCache(domain, true, 600) // Set a lock for 300 seconds
+		public.SetCache(lockKey, true, 600) // Set a lock for 600 seconds
 
 		for _, toUrl := range config.Urls {
 			urlMd5 := public.Md5(toUrl)
@@ -1265,7 +1366,7 @@ func AutoGetProjectInfo() {
 		}
 
 		// Clear the cache for this domain
-		public.RemoveCache(domain)
+		public.RemoveCache(lockKey)
 
 	}
 }

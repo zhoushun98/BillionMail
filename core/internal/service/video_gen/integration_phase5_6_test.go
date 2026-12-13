@@ -2,6 +2,7 @@ package video_gen
 
 import (
 	"context"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -84,7 +85,9 @@ func TestIntegration_Tier1_FullVideoOutreachPipeline(t *testing.T) {
 	assert.Contains(t, thumbURL, "video-outreach/contact-42/thumbnail.png")
 	assert.Contains(t, landingURL, "video=")
 	assert.Contains(t, landingURL, "thumb=")
-	assert.Contains(t, landingURL, "name=Dr. Bright")
+	lu, err := url.Parse(landingURL)
+	require.NoError(t, err)
+	assert.Equal(t, "Dr. Bright", lu.Query().Get("name"))
 }
 
 func TestIntegration_Tier2_TextOnlyPipeline(t *testing.T) {
@@ -211,9 +214,11 @@ func TestIntegration_LandingPageURL_ContainsAllParams(t *testing.T) {
 	)
 
 	assert.Contains(t, landingURL, "douro-digital-agency.vercel.app")
-	assert.Contains(t, landingURL, "video=https://cdn.test.com/video-outreach/c1/video.mp4")
-	assert.Contains(t, landingURL, "thumb=https://cdn.test.com/video-outreach/c1/thumb.png")
-	assert.Contains(t, landingURL, "name=Dr. Smith")
+	lu, err := url.Parse(landingURL)
+	require.NoError(t, err)
+	assert.Equal(t, "https://cdn.test.com/video-outreach/c1/video.mp4", lu.Query().Get("video"))
+	assert.Equal(t, "https://cdn.test.com/video-outreach/c1/thumb.png", lu.Query().Get("thumb"))
+	assert.Equal(t, "Dr. Smith", lu.Query().Get("name"))
 }
 
 // --- UploadFile Error Handling ---

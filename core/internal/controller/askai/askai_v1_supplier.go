@@ -29,7 +29,11 @@ func (c *ControllerV1) Models(ctx context.Context, req *v1.ModelsReq) (res *v1.M
 
 func (c *ControllerV1) AddModel(ctx context.Context, req *v1.AddModelReq) (res *v1.AddModelRes, err error) {
 	res = &v1.AddModelRes{}
-	res.Data = askai.AddModel(req.SupplierName, req.Title, req.ModelId, req.MaxTokens, req.Capability)
+	// 之前把 error 塞进 Data 并一律返回成功，非法供应商名被拒绝时前端也会显示添加成功
+	if err = askai.AddModel(req.SupplierName, req.Title, req.ModelId, req.MaxTokens, req.Capability); err != nil {
+		res.SetError(err)
+		return res, nil
+	}
 	res.SetSuccess(public.LangCtx(ctx, "Model added successfully"))
 	return res, nil
 }

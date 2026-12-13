@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/gogf/gf/v2/frame/g"
 )
@@ -70,28 +73,82 @@ type ChatInfo struct {
 	UpdateTime   int64     `json:"update_time"`  // Last update time of the chat
 }
 
-var ChatStatus = map[string]bool{}
+// chatRun 记录一次进行中的对话。Stop 通过 cancel 立即中断上游流式请求（Recv 阻塞时也能生效），
+// stopped 用来区分「用户主动停止」与其他原因的中断。
+type chatRun struct {
+	cancel  context.CancelFunc
+	stopped atomic.Bool
+}
+
+// chatRuns 会被并发的 Chat/Stop 请求读写，必须加锁：Go 的 map 并发读写会直接 fatal，无法 recover。
+// 同一 chatId 可能同时有多次对话（如多个标签页），所以按 chatId 保存一组。
+var (
+	chatRunsMu sync.Mutex
+	chatRuns   = make(map[string]map[*chatRun]struct{})
+)
+
+// startChatRun 登记 chatId 的一次对话，返回可被 Stop 取消的 ctx，以及对话结束时调用的注销函数。
+func startChatRun(parent context.Context, chatId string) (context.Context, *chatRun, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	run := &chatRun{cancel: cancel}
+
+	chatRunsMu.Lock()
+	if chatRuns[chatId] == nil {
+		chatRuns[chatId] = make(map[*chatRun]struct{})
+	}
+	chatRuns[chatId][run] = struct{}{}
+	chatRunsMu.Unlock()
+
+	return ctx, run, func() {
+		chatRunsMu.Lock()
+		delete(chatRuns[chatId], run)
+		if len(chatRuns[chatId]) == 0 {
+			delete(chatRuns, chatId)
+		}
+		chatRunsMu.Unlock()
+		cancel()
+	}
+}
+
+// stopChatRun 停止 chatId 上所有进行中的对话，没有进行中的对话时返回 false。
+func stopChatRun(chatId string) bool {
+	chatRunsMu.Lock()
+	defer chatRunsMu.Unlock()
+	runs := chatRuns[chatId]
+	if len(runs) == 0 {
+		return false
+	}
+	for run := range runs {
+		run.stopped.Store(true)
+		run.cancel()
+	}
+	return true
+}
 
 func SaveTempChat(chatId string, chatInfo *TempChat) error {
 	// Implementation for saving a temporary chat
 	// This function should handle the logic for saving the temporary chat information
-	tempChatPath := CHAT_CONFIG_PATH + "/" + chatId
-	if !public.FileExists(tempChatPath) {
-		os.MkdirAll(tempChatPath, os.ModePerm)
+	tempChatPath, err := chatPath(chatId)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(tempChatPath, dirPerm); err != nil {
+		return err
 	}
 	jsonData, err := json.Marshal(chatInfo)
 	if err != nil {
 		return err
 	}
-	tempChatFile := tempChatPath + "/config.json"
-	os.WriteFile(tempChatFile, jsonData, 0644)
-	return nil
+	return writeFileMode(filepath.Join(tempChatPath, "config.json"), jsonData, filePerm)
 }
 
 func GetTempChat(chatId string) (*TempChat, error) {
 	// Implementation for retrieving a temporary chat
 	// This function should handle the logic for loading the temporary chat information
-	tempChatPath := CHAT_CONFIG_PATH + "/" + chatId + "/config.json"
+	tempChatPath, err := chatPath(chatId, "config.json")
+	if err != nil {
+		return nil, err
+	}
 	if !public.FileExists(tempChatPath) {
 		return nil, os.ErrNotExist
 	}
@@ -110,26 +167,31 @@ func GetTempChat(chatId string) (*TempChat, error) {
 func SaveChat(chatId string, chatInfo *ChatInfo) error {
 	// Implementation for saving chat information
 	// This function should handle the logic for saving the chat information
-	chatPath := CHAT_CONFIG_PATH + "/" + chatId
-	if !public.FileExists(chatPath) {
-		os.MkdirAll(chatPath, os.ModePerm)
+	chatDir, err := chatPath(chatId)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(chatDir, dirPerm); err != nil {
+		return err
 	}
 	jsonData, err := json.Marshal(chatInfo)
 	if err != nil {
 		return err
 	}
-	chatFile := chatPath + "/info.json"
-	return os.WriteFile(chatFile, jsonData, 0644)
+	return writeFileMode(filepath.Join(chatDir, "info.json"), jsonData, filePerm)
 }
 
 func GetChat(chatId string) (*ChatInfo, error) {
 	// Implementation for retrieving chat information
 	// This function should handle the logic for loading the chat information
-	chatPath := CHAT_CONFIG_PATH + "/" + chatId + "/info.json"
-	if !public.FileExists(chatPath) {
+	chatFile, err := chatPath(chatId, "info.json")
+	if err != nil {
+		return nil, err
+	}
+	if !public.FileExists(chatFile) {
 		return nil, os.ErrNotExist
 	}
-	data, err := os.ReadFile(chatPath)
+	data, err := os.ReadFile(chatFile)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +204,10 @@ func GetChat(chatId string) (*ChatInfo, error) {
 }
 
 func GetMessages(chatId string) []Message {
-	messageFile := CHAT_CONFIG_PATH + "/" + chatId + "/message.json"
+	messageFile, err := chatPath(chatId, "message.json")
+	if err != nil {
+		return []Message{}
+	}
 	if !public.FileExists(messageFile) {
 		return []Message{} // Return an empty slice if the file does not exist
 	}
@@ -161,6 +226,10 @@ func GetMessages(chatId string) []Message {
 func CreateChat(Domain string, AddType int, TempName string) (string, error) {
 	// Implementation for creating a chat
 	// This function should handle the logic for creating a chat based on the provided parameters
+	// Domain 会被存进 chat 配置，之后对话时用来拼项目配置路径，这里提前拒绝非法值
+	if err := validateDomain(Domain); err != nil {
+		return "", err
+	}
 	chatId := GetUUID()
 	pData := TempChat{
 		ChatId:      chatId,
@@ -269,15 +338,14 @@ func Chat(ctx context.Context, chatId string, supplierName string, modelId strin
 		return errors.New("Failed to save chat")
 	}
 
-	ChatStatus[chatId] = true // Set chat status to active
-	defer func() {
-		delete(ChatStatus, chatId) // Ensure chat status is removed after processing
-	}()
+	runCtx, run, finish := startChatRun(ctx, chatId)
+	defer finish()
 
-	aiObj := NewOpenAI(ctx, supplierInfo.ApiKey, supplierInfo.BaseUrl, modelId, chatId, supplierName, modelInfo.MaxTokens)
+	aiObj := NewOpenAI(runCtx, supplierInfo.ApiKey, supplierInfo.BaseUrl, modelId, chatId, supplierName, modelInfo.MaxTokens)
 	if aiObj == nil {
 		return errors.New("failed to initialize AI client")
 	}
+	aiObj.run = run
 	aiObj.GetClient()
 	return aiObj.Chat(content, isText)
 }
@@ -285,24 +353,25 @@ func Chat(ctx context.Context, chatId string, supplierName string, modelId strin
 // RemoveChat removes a chat by its ID
 // This function should handle the logic for removing a chat based on the provided chat ID
 func RemoveChat(chatId string) error {
-	chatPath := CHAT_CONFIG_PATH + "/" + chatId
-	if !public.FileExists(chatPath) {
-		return os.ErrNotExist
-	}
-	err := os.RemoveAll(chatPath)
+	chatDir, err := chatPath(chatId)
 	if err != nil {
 		return err
 	}
-	return nil
+	if !public.FileExists(chatDir) {
+		return os.ErrNotExist
+	}
+	return os.RemoveAll(chatDir)
 }
 
 func Stop(chatId string) error {
 	// Implementation for stopping a chat
 	// This function should handle the logic for stopping a chat based on the provided parameters
-	if _, exists := ChatStatus[chatId]; !exists {
+	if err := validateChatId(chatId); err != nil {
+		return err
+	}
+	if !stopChatRun(chatId) {
 		return errors.New("Chat not found or already stopped")
 	}
-	ChatStatus[chatId] = false // Set chat status to inactive
 	return nil
 }
 
@@ -321,7 +390,10 @@ func GetLastUsage(chatId string) ChatUsage {
 // This function should handle the logic for loading the HTML content of a chat based on the provided chat ID
 func GetHtml(chatId string) (string, error) {
 	var htmlContent string
-	filename := CHAT_CONFIG_PATH + "/" + chatId + "/code.html"
+	filename, err := chatPath(chatId, "code.html")
+	if err != nil {
+		return "", err
+	}
 	if !public.FileExists(filename) {
 		messages := GetMessages(chatId)
 		messagesLen := len(messages)
@@ -356,20 +428,36 @@ func GetHtml(chatId string) (string, error) {
 // ModifyHtml modifies the HTML content of a chat by its ID
 // This function should handle the logic for modifying the HTML content of a chat based on the provided chat ID and content
 func ModifyHtml(chatId string, content string) error {
-	filename := CHAT_CONFIG_PATH + "/" + chatId + "/code.html"
-	// if !public.FileExists(filename) {
-	// 	return errors.New("HTML file not found")
-	// }
+	filename, err := chatHtmlFile(chatId)
+	if err != nil {
+		return err
+	}
 	g.DB().Model("email_templates").Where("chat_id", chatId).Update(g.Map{
 		"content": content, // Update the HTML content in the database
 	})
 
-	return os.WriteFile(filename, []byte(content), os.ModePerm)
+	return writeFileMode(filename, []byte(content), filePerm)
+}
+
+// chatHtmlFile 返回 chat 目录下 code.html 的路径。chat 目录只能由 create_chat 创建，
+// 写 HTML 前目录不存在就报错，不顺手创建目录。
+func chatHtmlFile(chatId string) (string, error) {
+	chatDir, err := chatPath(chatId)
+	if err != nil {
+		return "", err
+	}
+	if fi, err := os.Stat(chatDir); err != nil || !fi.IsDir() {
+		return "", errors.New("Chat not found")
+	}
+	return filepath.Join(chatDir, "code.html"), nil
 }
 
 func CopyChat(chatId string, domain string) (string, string, error) {
 	// Implementation for copying a chat
 	// This function should handle the logic for copying a chat based on the provided chat ID and domain
+	if err := validateDomain(domain); err != nil {
+		return "", "", err
+	}
 
 	chatInfo, err := GetChat(chatId)
 	if err != nil {
@@ -407,9 +495,15 @@ func CopyChat(chatId string, domain string) (string, string, error) {
 		return "", "", err
 	}
 
-	oldChatId := chatInfo.ChatId
-	oldCodeFile := CHAT_CONFIG_PATH + "/" + oldChatId + "/code.html"
-	newCodeFile := CHAT_CONFIG_PATH + "/" + newChatId + "/code.html"
+	// 用已校验的 chatId 定位源文件，不信任 info.json 里存的 ChatId
+	oldCodeFile, err := chatPath(chatId, "code.html")
+	if err != nil {
+		return "", "", err
+	}
+	newCodeFile, err := chatPath(newChatId, "code.html")
+	if err != nil {
+		return "", "", err
+	}
 	oldCode := ""
 	if public.FileExists(oldCodeFile) {
 		oldCodeBytes, err := os.ReadFile(oldCodeFile)
@@ -417,7 +511,7 @@ func CopyChat(chatId string, domain string) (string, string, error) {
 		if err != nil {
 			return "", oldCode, err
 		}
-		err = os.WriteFile(newCodeFile, oldCodeBytes, os.ModePerm)
+		err = writeFileMode(newCodeFile, oldCodeBytes, filePerm)
 		if err != nil {
 			return "", oldCode, err
 		}

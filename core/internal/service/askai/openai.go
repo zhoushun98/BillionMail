@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -63,6 +64,21 @@ type OpenAI struct {
 	UserContent             string    // User content for the chat
 	IsModify                bool      // Indicates if the chat is being modified
 
+	run            *chatRun // 本次对话在登记表中的记录，Stop 通过它通知停止
+	toolCallRounds int      // 已执行的工具调用轮数
+}
+
+// maxToolCallRounds 单次回复最多执行的工具调用轮数。
+const maxToolCallRounds = 5
+
+// stopRequested 用户通过 Stop 主动停止了本次对话。
+func (o *OpenAI) stopRequested() bool {
+	return o.run != nil && o.run.stopped.Load()
+}
+
+// ctxDone 本次对话的 ctx 已结束（用户停止或客户端断开）。
+func (o *OpenAI) ctxDone() bool {
+	return o.Ctx != nil && o.Ctx.Err() != nil
 }
 
 const (
@@ -133,14 +149,13 @@ var SYSTEM_PROMPT_TOKENS = 0
 
 // GetClient returns the OpenAI client
 func (o *OpenAI) GetClient() *openai.Client {
-	if o.SupplierName == "openai" {
-		o.Client = openai.NewClient(o.ApiKey)
-	} else {
-		config := openai.DefaultConfig(o.ApiKey)
+	config := openai.DefaultConfig(o.ApiKey)
+	if o.SupplierName != "openai" {
 		config.BaseURL = o.BaseUrl
-
-		o.Client = openai.NewClientWithConfig(config)
 	}
+	// 默认的 http.Client 没有任何超时，上游不响应时请求会一直挂着
+	config.HTTPClient = upstreamHTTPClient
+	o.Client = openai.NewClientWithConfig(config)
 	return o.Client
 }
 
@@ -175,8 +190,11 @@ func (o *OpenAI) RegisterWebSearchTool() openai.Tool {
 
 func (o *OpenAI) HttpRequestTool(url string) string {
 	urlKey := public.Md5(url)
-	cachePath := CHAT_CONFIG_PATH + "/" + o.ChatId + "/temp"
-	cacheFile := cachePath + "/" + urlKey
+	cachePath, err := chatPath(o.ChatId, "temp")
+	if err != nil {
+		return ""
+	}
+	cacheFile := filepath.Join(cachePath, urlKey)
 
 	// 1. 先查本地缓存
 	if public.FileExists(cacheFile) {
@@ -599,6 +617,8 @@ func (o *OpenAI) GetMessages() []openai.ChatCompletionMessage {
 func (o *OpenAI) CreateChatCompletionStream(request *ghttp.Request, req openai.ChatCompletionRequest, isText bool) error {
 	stream, err := o.Client.CreateChatCompletionStream(o.Ctx, req)
 	if err != nil {
+		// go-openai 会把整段错误响应体拼进错误信息，截断后再记录并返回给前端
+		err = truncateError(err)
 		fmt.Println("Error creating chat completion stream:", err)
 		return err
 	}
@@ -608,7 +628,7 @@ func (o *OpenAI) CreateChatCompletionStream(request *ghttp.Request, req openai.C
 	toolId := ""
 	finishReason := ""
 	for {
-		if ChatStatus[o.ChatId] == false {
+		if o.stopRequested() {
 			finishReason = "stop"
 			break
 		}
@@ -618,13 +638,23 @@ func (o *OpenAI) CreateChatCompletionStream(request *ghttp.Request, req openai.C
 			break
 		}
 		if err != nil {
-			fmt.Println("Error receiving stream:", err)
+			// Stop 会取消 ctx，阻塞中的 Recv 随即返回错误
+			if o.stopRequested() {
+				finishReason = "stop"
+			} else {
+				fmt.Println("Error receiving stream:", err)
+			}
 			// return err
 			break
 		}
+		// 部分供应商会发送不带 choices 的分片（如最后的 usage 统计），直接取 Choices[0] 会越界 panic
+		if len(response.Choices) == 0 {
+			continue
+		}
+		choice := response.Choices[0]
 		// Check if the response contains tool calls
-		if len(response.Choices[0].Delta.ToolCalls) > 0 {
-			for _, toolCall := range response.Choices[0].Delta.ToolCalls {
+		if len(choice.Delta.ToolCalls) > 0 {
+			for _, toolCall := range choice.Delta.ToolCalls {
 				if toolCall.ID != "" {
 					toolId = toolCall.ID
 				}
@@ -644,21 +674,21 @@ func (o *OpenAI) CreateChatCompletionStream(request *ghttp.Request, req openai.C
 			}
 		} else {
 			// Set Usage.PromptTokens, CompletionTokens, and TotalTokens
-			o.Usage.CompletionTokens += len(response.Choices[0].Delta.Content)
+			o.Usage.CompletionTokens += len(choice.Delta.Content)
 			o.Usage.TotalTokens += o.Usage.PromptTokens + o.Usage.CompletionTokens
-			finishReason = string(response.Choices[0].FinishReason)
+			finishReason = string(choice.FinishReason)
 
-			messageBody := response.Choices[0].Delta.Content
+			messageBody := choice.Delta.Content
 			if messageBody == "" {
-				if response.Choices[0].Delta.ReasoningContent != "" {
+				if choice.Delta.ReasoningContent != "" {
 					if !o.IsThinkContent {
 						o.ThinkStart = true
 					} else {
 						o.ThinkStart = false
 					}
 					o.IsThinking = true
-					o.IsThinkContent = true                                  // Set thinking content state to true
-					messageBody = response.Choices[0].Delta.ReasoningContent // Use reasoning content
+					o.IsThinkContent = true                     // Set thinking content state to true
+					messageBody = choice.Delta.ReasoningContent // Use reasoning content
 				} else {
 					continue // Skip empty messages
 				}
@@ -678,13 +708,16 @@ func (o *OpenAI) CreateChatCompletionStream(request *ghttp.Request, req openai.C
 		}
 	}
 
-	if len(toolCallMap) > 0 {
+	// 已停止或客户端已断开时不再继续工具调用：ctx 已取消，新请求必然失败，还会丢掉已生成的内容。
+	// 工具调用轮数达到上限时也直接结束，防止模型反复要求调用工具导致无限递归。
+	if len(toolCallMap) > 0 && !o.ctxDone() && o.toolCallRounds < maxToolCallRounds {
+		o.toolCallRounds++
 		// If there are tool calls, write them to the response
 		for _, toolCall := range toolCallMap {
 			if toolCall.Function.Name == TOOL_NAME_HTTP_REQUEST {
 				var params WebSearchParams
 				if err := json.Unmarshal([]byte(toolCall.Function.Arguments), &params); err != nil {
-					return fmt.Errorf("failed to unmarshal tool call arguments: %v, %s", err, toolCall.Function.Arguments)
+					return truncateError(fmt.Errorf("failed to unmarshal tool call arguments: %v, %s", err, toolCall.Function.Arguments))
 				}
 
 				o.WriteEvent(request, "\n\n<tool>Requesting URL: "+params.Url, isText, false)
@@ -829,14 +862,20 @@ func (o *OpenAI) WriteHtml() {
 	// 	return
 	// }
 	if o.HtmlContent != "" {
-		filename := CHAT_CONFIG_PATH + "/" + o.ChatId + "/code.html"
+		filename, err := chatHtmlFile(o.ChatId)
+		if err != nil {
+			fmt.Println("Error writing HTML content:", err)
+			return
+		}
 		o.HtmlContent = strings.Trim(o.HtmlContent, "`")
 		if strings.HasPrefix(o.HtmlContent, "html") {
 			o.HtmlContent = o.HtmlContent[4:] // Remove the "html" prefix if present
 		}
 		o.HtmlContent = strings.TrimSpace(o.HtmlContent) // Trim leading and trailing whitespace
 		o.HtmlContent = strings.Trim(o.HtmlContent, "`")
-		os.WriteFile(filename, []byte(o.HtmlContent), os.ModePerm)
+		if err := writeFileMode(filename, []byte(o.HtmlContent), filePerm); err != nil {
+			fmt.Println("Error writing HTML content:", err)
+		}
 		g.DB().Model("email_templates").Where("chat_id", o.ChatId).Update(g.Map{
 			"content": o.HtmlContent, // Update the HTML content in the database
 		})
@@ -844,8 +883,11 @@ func (o *OpenAI) WriteHtml() {
 }
 
 func (o *OpenAI) ReadMessages() []Message {
-	messageFile := CHAT_CONFIG_PATH + "/" + o.ChatId + "/message.json"
 	var messages []Message
+	messageFile, err := chatPath(o.ChatId, "message.json")
+	if err != nil {
+		return messages
+	}
 	if !public.FileExists(messageFile) {
 		return messages // Return nil if the message file does not exist
 	}
@@ -869,12 +911,15 @@ func (o *OpenAI) ReadMessages() []Message {
 // SaveMessages saves the messages to a file
 // It creates a directory for the chat if it does not exist and writes the messages to a JSON file
 func (o *OpenAI) SaveMessages(messages []Message) error {
-	messageFile := CHAT_CONFIG_PATH + "/" + o.ChatId + "/message.json"
+	messageFile, err := chatPath(o.ChatId, "message.json")
+	if err != nil {
+		return err
+	}
 	updatedContent, err := json.Marshal(messages)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(messageFile, updatedContent, os.ModePerm)
+	return writeFileMode(messageFile, updatedContent, filePerm)
 }
 
 func (o *OpenAI) AppendMessage(message ...Message) {
